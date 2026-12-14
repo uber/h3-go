@@ -76,6 +76,16 @@ func BenchmarkLatLngToCell(b *testing.B) {
 	}
 }
 
+func BenchmarkLatLngToCellByRes(b *testing.B) {
+	for res := range MaxResolution + 1 {
+		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
+			for b.Loop() {
+				_, _ = LatLngToCell(benchGeo, res)
+			}
+		})
+	}
+}
+
 func BenchmarkCellToBoundary(b *testing.B) {
 	for b.Loop() {
 		_, _ = CellToBoundary(benchCell)

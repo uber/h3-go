@@ -18,6 +18,7 @@ package h3
 
 import (
 	"math"
+	"math/bits"
 )
 
 type (
@@ -688,16 +689,144 @@ func (c Cell) rotatePent60cw() Cell {
 
 // --- FaceIJK to H3 index ---
 
+// coordAxial is an IJK coordinate reduced to two axes by subtracting k from i
+// and j. Unlike a normalized coordIJK its components may be negative, and both
+// aperture-7 maps are linear in it.
+type coordAxial struct {
+	i, j int
+}
+
+const (
+	// digitStepResolutions is the number of resolution digits one digitSteps
+	// entry holds.
+	digitStepResolutions = 4
+
+	// digitStepModulus is the factor by which digitStepResolutions aperture-7
+	// steps scale an axial coordinate. Two consecutive steps, one of each
+	// class, compose to a pure scaling by aperture, so four scale by its
+	// square.
+	digitStepModulus = aperture * aperture
+
+	// aperture is the number of children of a cell.
+	aperture = 7
+)
+
+// digitStep is one entry of digitSteps: the digits of digitStepResolutions
+// consecutive resolutions, and the part of the axial coordinate they account
+// for.
+type digitStep struct {
+	// digits holds the digits as they sit in an index, the finest resolution
+	// in the lowest bits.
+	digits uint16
+	// offsetI and offsetJ are the coordinate, in the grid of the finest
+	// resolution, of the cell relative to the center of its ancestor
+	// digitStepResolutions coarser. Subtracting them leaves an exact multiple
+	// of digitStepModulus.
+	offsetI, offsetJ int8
+}
+
+// digitSteps maps an axial coordinate, reduced modulo digitStepModulus on each
+// axis, to its digitStep. The first index is 1 when the finest of the
+// resolutions is Class III and 0 when it is Class II.
+//
+// Rounding to the parent commutes with shifting the coordinate by a parent
+// lattice vector, so the digits of digitStepResolutions resolutions depend only
+// on the position within the lattice of the ancestor that many resolutions
+// coarser. That lattice is every multiple of digitStepModulus, which is what
+// lets a residue stand for the coordinate.
+var digitSteps = buildDigitSteps()
+
+// buildDigitSteps computes digitSteps by walking one representative of every
+// residue class up digitStepResolutions resolutions a digit at a time.
+func buildDigitSteps() (steps [2][digitStepModulus * digitStepModulus]digitStep) {
+	for class := range steps {
+		for index := range steps[class] {
+			start := coordIJK{i: index / digitStepModulus, j: index % digitStepModulus}
+			ancestor := start
+			digits := 0
+
+			for i := range digitStepResolutions {
+				child := ancestor
+
+				var center coordIJK
+
+				// The class alternates with each resolution, starting from
+				// the class of the finest.
+				if isResClassIII(class + i) {
+					ancestor = child.upAp7()
+					center = ancestor.downAp7()
+				} else {
+					ancestor = child.upAp7r()
+					center = ancestor.downAp7r()
+				}
+
+				digits |= child.sub(center).toDigit() << (i * perDigitOffset)
+			}
+
+			steps[class][index] = digitStep{
+				digits:  uint16(digits),
+				offsetI: int8(start.i - digitStepModulus*(ancestor.i-ancestor.k)), //nolint:gosec // within the ancestor's cell, far below 127
+				offsetJ: int8(start.j - digitStepModulus*(ancestor.j-ancestor.k)), //nolint:gosec // within the ancestor's cell, far below 127
+			}
+		}
+	}
+
+	return steps
+}
+
+// digitStepResidue returns value modulo digitStepModulus, in [0,
+// digitStepModulus) for negative values too.
+func digitStepResidue(value int) int {
+	residue := value % digitStepModulus
+
+	return residue + digitStepModulus&(residue>>(bits.UintSize-1))
+}
+
+// digitStep returns the digits of the digitStepResolutions resolutions ending
+// at the one c is a coordinate of, and the coordinate of the ancestor at the
+// resolution above them. classIII is 1 when c's resolution is Class III and 0
+// when it is Class II.
+func (c coordAxial) digitStep(classIII int) (int, coordAxial) {
+	step := &digitSteps[classIII][digitStepModulus*digitStepResidue(c.i)+digitStepResidue(c.j)]
+
+	return int(step.digits), coordAxial{
+		i: (c.i - int(step.offsetI)) / digitStepModulus,
+		j: (c.j - int(step.offsetJ)) / digitStepModulus,
+	}
+}
+
+// centerDescendant returns the coordinate of the center descendant of c, a
+// coordinate at res, at resolution digitStepResolutions. res must be in [1,
+// digitStepResolutions).
+func (c coordAxial) centerDescendant(res int) coordAxial {
+	const pair = 2
+
+	steps := digitStepResolutions - res
+
+	// A pair of steps down, one of each class, scales by aperture.
+	if steps >= pair {
+		c = coordAxial{i: aperture * c.i, j: aperture * c.j}
+	}
+
+	// An odd step left over is the one into resolution digitStepResolutions,
+	// which is Class II.
+	if steps%pair == 1 {
+		c = coordAxial{i: 3*c.i - c.j, j: c.i + 2*c.j}
+	}
+
+	return c
+}
+
 // toH3 encodes a face-centered IJK coordinate at the given resolution into an H3
 // cell index. It sets the mode and resolution, walks from the finest resolution
-// up to the base cell (deriving each resolution digit from the offset between a
-// cell and its parent's center), then applies the base cell's canonical
-// rotations — with the extra pentagon handling for pentagon base cells. It
-// returns ErrFailed if the coordinate is out of the encodable range.
+// up to the base cell digitStepResolutions digits at a time, then applies the
+// base cell's canonical rotations — with the extra pentagon handling for
+// pentagon base cells. It returns ErrFailed if the coordinate is out of the
+// encodable range.
 func (fijk faceIJK) toH3(res int) (Cell, error) {
-	h := Cell(h3Init)
-	h |= Cell(cellMode) << modeOffset
-	h |= Cell(res) << resolutionOffset
+	cell := Cell(h3Init)
+	cell |= Cell(cellMode) << modeOffset
+	cell |= Cell(res) << resolutionOffset
 
 	if res == 0 {
 		if fijk.coord.i > maxFaceCoord || fijk.coord.j > maxFaceCoord ||
@@ -705,65 +834,64 @@ func (fijk faceIJK) toH3(res int) (Cell, error) {
 			return 0, ErrFailed
 		}
 
-		bc := faceIjkBaseCells[fijk.face][fijk.coord.i][fijk.coord.j][fijk.coord.k].baseCell
-		h |= Cell(bc) << baseCellOffset
+		baseCell := faceIjkBaseCells[fijk.face][fijk.coord.i][fijk.coord.j][fijk.coord.k].baseCell
+		cell |= Cell(baseCell) << baseCellOffset
 
-		return h, nil
+		return cell, nil
 	}
 
-	// Walk the coordinate up to the base cell one resolution at a time; the
-	// digit at each resolution is the offset of the finer coordinate from the
-	// center of its parent.
-	fijkBC := fijk
-	ijk := fijk.coord
+	axial := coordAxial{i: fijk.coord.i - fijk.coord.k, j: fijk.coord.j - fijk.coord.k}
+	digitRes := res
 
-	for r := res - 1; r >= 0; r-- {
-		lastIJK := ijk
+	for ; digitRes >= digitStepResolutions; digitRes -= digitStepResolutions {
+		var digits int
 
-		var lastCenter coordIJK
-
-		if isResClassIII(r + 1) {
-			ijk = ijk.upAp7()
-			lastCenter = ijk.downAp7()
-		} else {
-			ijk = ijk.upAp7r()
-			lastCenter = ijk.downAp7r()
-		}
-
-		h = h.setIndexDigit(r+1, lastIJK.sub(lastCenter).toDigit())
+		digits, axial = axial.digitStep(digitRes % 2)
+		shift := (MaxResolution - digitRes) * perDigitOffset
+		cell = cell&^(Cell(1<<(digitStepResolutions*perDigitOffset)-1)<<shift) | Cell(digits)<<shift
 	}
 
-	fijkBC.coord = ijk
+	if digitRes > 0 {
+		// Fewer digits remain than a step holds. The center descendant at
+		// resolution digitStepResolutions has the same ancestors, and digits
+		// of zero below digitRes, so take its step and drop those.
+		var digits int
 
-	if fijkBC.coord.i > maxFaceCoord || fijkBC.coord.j > maxFaceCoord ||
-		fijkBC.coord.k > maxFaceCoord {
+		digits, axial = axial.centerDescendant(digitRes).digitStep(0)
+		digits >>= (digitStepResolutions - digitRes) * perDigitOffset
+		shift := (MaxResolution - digitRes) * perDigitOffset
+		cell = cell&^(Cell(1<<(digitRes*perDigitOffset)-1)<<shift) | Cell(digits)<<shift
+	}
+
+	baseCoord := coordIJK{i: axial.i, j: axial.j}.normalize()
+	if baseCoord.i > maxFaceCoord || baseCoord.j > maxFaceCoord || baseCoord.k > maxFaceCoord {
 		return 0, ErrFailed
 	}
 
-	bcRot := faceIjkBaseCells[fijkBC.face][fijkBC.coord.i][fijkBC.coord.j][fijkBC.coord.k]
-	baseCell := bcRot.baseCell
-	numRots := bcRot.ccwRot60
+	rotation := faceIjkBaseCells[fijk.face][baseCoord.i][baseCoord.j][baseCoord.k]
+	baseCell := rotation.baseCell
+	numRots := rotation.ccwRot60
 
-	h |= Cell(baseCell) << baseCellOffset
+	cell |= Cell(baseCell) << baseCellOffset
 
 	if isBaseCellPentagon[baseCell] {
-		if h.leadingNonZeroDigit() == kAxesDigit {
+		if cell.leadingNonZeroDigit() == kAxesDigit {
 			offsets := baseCellCWOffsetPent[baseCell]
-			if offsets[0] == fijkBC.face || offsets[1] == fijkBC.face {
-				h = h.rotate60cw()
+			if offsets[0] == fijk.face || offsets[1] == fijk.face {
+				cell = cell.rotate60cw()
 			} else {
-				h = h.rotate60ccw()
+				cell = cell.rotate60ccw()
 			}
 		}
 
 		for range numRots {
-			h = h.rotatePent60ccw()
+			cell = cell.rotatePent60ccw()
 		}
 	} else if numRots != 0 {
-		h = h.rotate60ccwBy(numRots)
+		cell = cell.rotate60ccwBy(numRots)
 	}
 
-	return h, nil
+	return cell, nil
 }
 
 // --- FaceIJK to Vec3d / center point ---

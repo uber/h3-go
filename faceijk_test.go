@@ -19,6 +19,7 @@ package h3
 import (
 	"errors"
 	"math"
+	"math/rand"
 	"testing"
 )
 
@@ -77,6 +78,153 @@ func TestFaceIjkToH3OutOfRange(t *testing.T) {
 			}
 		})
 	}
+}
+
+// toH3Stepwise encodes fijk one resolution at a time, rounding to each parent
+// as it goes. It is the definition toH3 must reproduce: toH3 takes several
+// digits at a time from a table instead.
+func toH3Stepwise(fijk faceIJK, res int) (Cell, error) {
+	cell := Cell(h3Init)
+	cell |= Cell(cellMode) << modeOffset
+	cell |= Cell(res) << resolutionOffset
+
+	ijk := fijk.coord
+
+	for digitRes := res; digitRes > 0; digitRes-- {
+		child := ijk
+
+		var center coordIJK
+
+		if isResClassIII(digitRes) {
+			ijk = ijk.upAp7()
+			center = ijk.downAp7()
+		} else {
+			ijk = ijk.upAp7r()
+			center = ijk.downAp7r()
+		}
+
+		cell = cell.setIndexDigit(digitRes, child.sub(center).toDigit())
+	}
+
+	if ijk.i > maxFaceCoord || ijk.j > maxFaceCoord || ijk.k > maxFaceCoord {
+		return 0, ErrFailed
+	}
+
+	rotation := faceIjkBaseCells[fijk.face][ijk.i][ijk.j][ijk.k]
+	cell |= Cell(rotation.baseCell) << baseCellOffset
+
+	if isBaseCellPentagon[rotation.baseCell] {
+		if cell.leadingNonZeroDigit() == kAxesDigit {
+			offsets := baseCellCWOffsetPent[rotation.baseCell]
+			if offsets[0] == fijk.face || offsets[1] == fijk.face {
+				cell = cell.rotate60cw()
+			} else {
+				cell = cell.rotate60ccw()
+			}
+		}
+
+		for range rotation.ccwRot60 {
+			cell = cell.rotatePent60ccw()
+		}
+	} else if rotation.ccwRot60 != 0 {
+		cell = cell.rotate60ccwBy(rotation.ccwRot60)
+	}
+
+	return cell, nil
+}
+
+// assertToH3MatchesStepwise fails the test unless toH3 and toH3Stepwise agree
+// on the cell and the error for fijk at res. It returns the error they share.
+func assertToH3MatchesStepwise(t *testing.T, fijk faceIJK, res int) error {
+	t.Helper()
+
+	got, gotErr := fijk.toH3(res)
+	want, wantErr := toH3Stepwise(fijk, res)
+
+	if got != want || !errors.Is(gotErr, wantErr) {
+		t.Fatalf("toH3(%+v, %d) = %#x (%v), stepwise %#x (%v)",
+			fijk, res, uint64(got), gotErr, uint64(want), wantErr)
+	}
+
+	return gotErr
+}
+
+// TestFaceIjkToH3MatchesStepwise checks the table-driven encoding against the
+// digit-at-a-time one it replaces.
+func TestFaceIjkToH3MatchesStepwise(t *testing.T) {
+	t.Parallel()
+
+	// Every residue class of the table at every resolution, once with both
+	// axial components non-negative and once straddling zero, so the residue
+	// of a negative component is covered too.
+	t.Run("every_residue", func(t *testing.T) {
+		t.Parallel()
+
+		const straddle = digitStepModulus / 2
+
+		for res := range MaxResolution + 1 {
+			for index := range digitStepModulus * digitStepModulus {
+				coord := coordIJK{i: index / digitStepModulus, j: index % digitStepModulus}
+				face := index % NumIcosaFaces
+
+				for _, giveCoord := range []coordIJK{coord, coord.add(coordIJK{k: straddle}).normalize()} {
+					err := assertToH3MatchesStepwise(t, faceIJK{face: face, coord: giveCoord}, res)
+
+					// From this resolution on these coordinates sit within a
+					// base cell of the face center, so the comparison is of
+					// cells and not of failures.
+					if res >= digitStepResolutions && err != nil {
+						t.Fatalf("toH3(%+v, %d): unexpected error %v", giveCoord, res, err)
+					}
+				}
+			}
+		}
+	})
+
+	// Every coordinate around the face center, in range or not, at the
+	// resolutions with fewer digits than a table entry holds.
+	t.Run("coarse_resolutions", func(t *testing.T) {
+		t.Parallel()
+
+		const span = 25
+
+		for res := range digitStepResolutions {
+			for face := range NumIcosaFaces {
+				for axialI := -span; axialI <= span; axialI++ {
+					for axialJ := -span; axialJ <= span; axialJ++ {
+						coord := coordIJK{i: axialI, j: axialJ}.normalize()
+						_ = assertToH3MatchesStepwise(t, faceIJK{face: face, coord: coord}, res)
+					}
+				}
+			}
+		}
+	})
+
+	// Coordinates as LatLngToCell produces them, across every face, base cell
+	// rotation and pentagon.
+	t.Run("random_points", func(t *testing.T) {
+		t.Parallel()
+
+		const (
+			seed       = 2
+			iterations = 20000
+		)
+
+		rng := rand.New(rand.NewSource(seed))
+
+		for range iterations {
+			// Uniform on the sphere, so the polar pentagons get their share.
+			lat := math.Asin(2*rng.Float64() - 1)
+			lng := (2*rng.Float64() - 1) * math.Pi
+			vec := latLngToVec3(lat, lng)
+
+			for res := range MaxResolution + 1 {
+				if err := assertToH3MatchesStepwise(t, vec.toFaceIjk(res), res); err != nil {
+					t.Fatalf("toH3 at (%v, %v) res %d: unexpected error %v", lat, lng, res, err)
+				}
+			}
+		}
+	})
 }
 
 // TestIcosahedronFacesKnown ports the testGetIcosahedronFaces.c regression cases:
