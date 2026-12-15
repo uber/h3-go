@@ -64,7 +64,7 @@ func CellAreaM2(c Cell) (float64, error) {
 // equator: mirroring preserves the enclosed area but reverses the winding,
 // so the sum is negated afterwards.
 func (b CellBoundary) areaRads2() float64 {
-	if len(b) == 0 {
+	if len(b) < 1 {
 		return 0
 	}
 
