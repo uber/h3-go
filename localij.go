@@ -342,10 +342,9 @@ func (c Cell) localIjkToCellOffOrigin(out Cell, dir, originBaseCell, baseCell in
 		}
 
 		// A negative entry would require revDir to be the k axis, which is
-		// impossible from a pentagon index base cell, so a range over it simply
-		// does nothing here.
-		for range pentagonRots {
-			out = out.rotatePent60ccw()
+		// impossible from a pentagon index base cell, so it is left alone here.
+		if pentagonRots > 0 {
+			out = out.rotatePent60ccwBy(pentagonRots)
 		}
 
 		return out, baseCell, nil

@@ -218,9 +218,7 @@ func (c Cell) neighborRotations(dir, rotations int) (Cell, int, error) {
 			}
 		}
 
-		for range newRotations {
-			current = current.rotatePent60ccw()
-		}
+		current = current.rotatePent60ccwBy(newRotations)
 
 		// Account for differing orientation of the base cells.
 		if oldBaseCell != newBaseCell {
