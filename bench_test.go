@@ -2,6 +2,7 @@ package h3
 
 import (
 	"math"
+	"math/rand"
 	"strconv"
 	"testing"
 )
@@ -17,6 +18,13 @@ var (
 	benchGeo2 = LatLng{
 		Lat: 38,
 		Lng: -121,
+	}
+	// benchGeoRotated lies in base cell 28, whose digits are rotated five
+	// times on the way out of the face's coordinate system. benchGeo and
+	// benchGeo2 lie in base cell 20, which needs no rotation.
+	benchGeoRotated = LatLng{
+		Lat: 25,
+		Lng: -5,
 	}
 	benchCell, _ = LatLngToCell(benchGeo, 15)
 
@@ -81,6 +89,62 @@ func BenchmarkLatLngToCellByRes(b *testing.B) {
 		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
 			for b.Loop() {
 				_, _ = LatLngToCell(benchGeo, res)
+			}
+		})
+	}
+}
+
+// benchGeos returns count points spread evenly over the sphere by area, the
+// same ones on every call.
+func benchGeos(count int) []LatLng {
+	random := rand.New(rand.NewSource(1))
+	geos := make([]LatLng, count)
+
+	for i := range geos {
+		geos[i] = LatLng{
+			Lat: math.Asin(2*random.Float64()-1) * RadsToDegs,
+			Lng: 360*random.Float64() - 180,
+		}
+	}
+
+	return geos
+}
+
+// BenchmarkLatLngToCellVariedByRes encodes a different point on every
+// iteration, so that table lookups and the base cell branches are not the same
+// ones each time, as they are for a single point.
+func BenchmarkLatLngToCellVariedByRes(b *testing.B) {
+	const count = 1 << 12
+
+	geos := benchGeos(count)
+
+	for res := range MaxResolution + 1 {
+		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
+			i := 0
+
+			for b.Loop() {
+				_, _ = LatLngToCell(geos[i%count], res)
+				i++
+			}
+		})
+	}
+}
+
+func BenchmarkLatLngToCellRotatedByRes(b *testing.B) {
+	for res := range MaxResolution + 1 {
+		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
+			for b.Loop() {
+				_, _ = LatLngToCell(benchGeoRotated, res)
+			}
+		})
+	}
+}
+
+func BenchmarkRotate60ccwBy(b *testing.B) {
+	for rotations := 1; rotations < 6; rotations++ {
+		b.Run("rotations="+strconv.Itoa(rotations), func(b *testing.B) {
+			for b.Loop() {
+				_ = benchCell.rotate60ccwBy(rotations)
 			}
 		})
 	}

@@ -54,16 +54,85 @@ const (
 
 // --- Face projection ---
 
+// faceGridSize is the number of faceGrid boxes along each axis.
+const faceGridSize = 16
+
+// faceGrid divides the cube from -1 to 1 on each axis into faceGridSize boxes
+// a side. Each entry has a bit set for every icosahedron face whose center may
+// be the nearest to some point of that box, so closestFace measures the
+// distance to those faces alone.
+var faceGrid = buildFaceGrid()
+
+// buildFaceGrid computes faceGrid.
+//
+// For unit vectors the squared distances from p to face centers f and g differ
+// by 2p·(g-f), which is linear in p, so over a box it is largest at a corner.
+// Face f is left out of a box when some g is nearer at every corner by a
+// margin far larger than the rounding of a distance or of a unit vector's
+// length.
+func buildFaceGrid() (grid [faceGridSize][faceGridSize][faceGridSize]uint32) {
+	const (
+		side   = 2.0 / faceGridSize
+		margin = 1e-9
+	)
+
+	for index := range faceGridSize * faceGridSize * faceGridSize {
+		indexX := index / (faceGridSize * faceGridSize)
+		indexY := index / faceGridSize % faceGridSize
+		indexZ := index % faceGridSize
+
+		// The box, widened so that a coordinate rounded across an edge is
+		// still inside.
+		low := vec3d{x: float64(indexX)*side - 1 - margin, y: float64(indexY)*side - 1 - margin, z: float64(indexZ)*side - 1 - margin}
+		high := vec3d{x: low.x + side + 2*margin, y: low.y + side + 2*margin, z: low.z + side + 2*margin}
+
+		for face, center := range faceCenterPoint {
+			nearest := true
+
+			for _, other := range faceCenterPoint {
+				// The most that p·(center-other) can be over the box.
+				most := max(low.x*(center.x-other.x), high.x*(center.x-other.x)) +
+					max(low.y*(center.y-other.y), high.y*(center.y-other.y)) +
+					max(low.z*(center.z-other.z), high.z*(center.z-other.z))
+
+				if most < -margin {
+					nearest = false
+
+					break
+				}
+			}
+
+			if nearest {
+				grid[indexX][indexY][indexZ] |= 1 << face
+			}
+		}
+	}
+
+	return grid
+}
+
+// faceGridIndex returns the index along one axis of the faceGrid box that
+// holds coordinate, a component of a unit vector.
+func faceGridIndex(coordinate float64) int {
+	// A component of 1 lands one past the end. One that is not a number
+	// converts to a different integer on each architecture, some of them
+	// negative, so the index is held to the grid at both ends.
+	return max(0, min(int((coordinate+1)*(faceGridSize/2)), faceGridSize-1))
+}
+
 // closestFace returns the icosahedron face whose center is nearest to the unit
 // vector v, along with the squared chord distance to that face center. The
-// nearest face is the one onto which v is gnomonically projected.
+// nearest face is the one onto which v is gnomonically projected. Of faces at
+// the same distance it is the lowest numbered.
 func (v vec3d) closestFace() (face int, sqd float64) {
 	sqd = 5.0
 
-	for f := range NumIcosaFaces {
-		s := faceCenterPoint[f].distSq(v)
-		if s < sqd {
-			face = f
+	faces := faceGrid[faceGridIndex(v.x)][faceGridIndex(v.y)][faceGridIndex(v.z)]
+	for ; faces != 0; faces &= faces - 1 {
+		candidate := bits.TrailingZeros32(faces)
+
+		if s := faceCenterPoint[candidate].distSq(v); s < sqd {
+			face = candidate
 			sqd = s
 		}
 	}
@@ -324,91 +393,71 @@ func (c coordIJK) toHex2d() vec2d {
 
 // --- Vec2d helpers ---
 
+// boolToInt returns 1 if condition is true and 0 otherwise. The compiler turns
+// it into a flag-setting instruction, not a branch.
+func boolToInt(condition bool) int {
+	if condition {
+		return 1
+	}
+
+	return 0
+}
+
 // toCoordIJK converts a 2D Hex coordinate (Cartesian, on a face) into the
 // nearest hexagon's normalized IJK coordinate. The rounding logic selects the
 // containing hex cell, and the sign-folding handles the three 120°-symmetric
 // sectors when x or y is negative.
+//
+// Which way each comparison goes is close to a coin flip from one point to the
+// next, so every choice is made by arithmetic on 0 and 1 and none by a branch.
 func (v vec2d) toCoordIJK() coordIJK {
-	var h coordIJK
+	// Fold the point into the quadrant where both coordinates are positive,
+	// and skew it onto the i and j axes.
+	skewJ := math.Abs(v.y) * mRSin60
+	skewI := math.Abs(v.x) + skewJ/2.0
 
-	h.k = 0
+	floorI := int(skewI)
+	floorJ := int(skewJ)
 
-	a1 := math.Abs(v.x)
-	a2 := math.Abs(v.y)
+	fractionI := skewI - float64(floorI)
+	fractionJ := skewJ - float64(floorJ)
 
-	x2 := a2 * mRSin60
-	x1 := a1 + x2/2.0
+	// The fraction lies in a unit rhombus shared by the hexagons at its four
+	// corners. Which thirds of the i axis it is in decides which edges between
+	// those hexagons it has to be compared with.
+	firstHalf := boolToInt(fractionI < 0.5)
+	firstThird := boolToInt(fractionI < 1.0/3.0)
+	firstTwoThirds := boolToInt(fractionI < 2.0/3.0)
 
-	m1 := int(x1)
-	m2 := int(x2)
+	inFirstThird := firstHalf & firstThird
+	inSecondSixth := firstHalf &^ firstThird
+	inThirdSixth := firstTwoThirds &^ firstHalf
+	inLastThird := 1 &^ (firstHalf | firstTwoThirds)
 
-	r1 := x1 - float64(m1)
-	r2 := x2 - float64(m2)
+	belowDiagonal := boolToInt(fractionJ < 1.0-fractionI)
 
-	if r1 < 0.5 {
-		if r1 < 1.0/3.0 {
-			if r2 < (1.0+r1)/2.0 {
-				h.i = m1
-				h.j = m2
-			} else {
-				h.i = m1
-				h.j = m2 + 1
-			}
-		} else {
-			if r2 < (1.0 - r1) {
-				h.j = m2
-			} else {
-				h.j = m2 + 1
-			}
+	// Each is 1 when the hexagon is one further along that axis than the floor.
+	stepI := inSecondSixth&boolToInt(1.0-fractionI <= fractionJ)&boolToInt(fractionJ < 2.0*fractionI) |
+		inThirdSixth&^(boolToInt(2.0*fractionI-1.0 < fractionJ)&belowDiagonal) |
+		inLastThird
+	stepJ := inFirstThird&^boolToInt(fractionJ < (1.0+fractionI)/2.0) |
+		(inSecondSixth|inThirdSixth)&^belowDiagonal |
+		inLastThird&^boolToInt(fractionJ < fractionI/2.0)
 
-			if (1.0-r1) <= r2 && r2 < (2.0*r1) {
-				h.i = m1 + 1
-			} else {
-				h.i = m1
-			}
-		}
-	} else {
-		if r1 < 2.0/3.0 {
-			if r2 < (1.0 - r1) {
-				h.j = m2
-			} else {
-				h.j = m2 + 1
-			}
+	coordI := floorI + stepI
+	coordJ := floorJ + stepJ
 
-			if (2.0*r1-1.0) < r2 && r2 < (1.0-r1) {
-				h.i = m1
-			} else {
-				h.i = m1 + 1
-			}
-		} else {
-			if r2 < (r1 / 2.0) {
-				h.i = m1 + 1
-				h.j = m2
-			} else {
-				h.i = m1 + 1
-				h.j = m2 + 1
-			}
-		}
-	}
+	// Unfold. A negative x reflects the hexagon across the j axis, which takes
+	// i to j-i. A negative y then reflects it across the i axis, which takes
+	// (i, j) to (i-j, -j). Each mask is all ones when its reflection applies.
+	reflectX := -boolToInt(v.x < 0.0)
+	reflectY := -boolToInt(v.y < 0.0)
 
-	if v.x < 0.0 {
-		if h.j%2 == 0 {
-			axisi := h.j / 2
-			diff := h.i - axisi
-			h.i -= 2 * diff
-		} else {
-			axisi := (h.j + 1) / 2
-			diff := h.i - axisi
-			h.i -= 2*diff + 1
-		}
-	}
+	coordI += (coordJ - 2*coordI) & reflectX
+	coordI -= coordJ & reflectY
+	coordJ = (coordJ ^ reflectY) - reflectY
 
-	if v.y < 0.0 {
-		h.i -= (2*h.j + 1) / 2
-		h.j = -h.j
-	}
-
-	return h.normalize()
+	return coordIJK{i: coordI, j: coordJ}.normalize()
 }
 
 // mag returns the magnitude (length) of a 2D vector.
@@ -573,25 +622,6 @@ func rotate60cw(digit int) int {
 	}
 }
 
-// digitRotate60ccw[n][d] is digit d rotated 60° counterclockwise n times, for
-// n in [0, 6). It lets a multi-step rotation of an index walk its digits once.
-var digitRotate60ccw = digitRotations()
-
-// digitRotations builds digitRotate60ccw by composing single rotations.
-func digitRotations() (ccw [6][numDigits + 1]int) {
-	for digit := range ccw[0] {
-		ccw[0][digit] = digit
-	}
-
-	for n := 1; n < len(ccw); n++ {
-		for digit := range ccw[n] {
-			ccw[n][digit] = rotate60ccw(ccw[n-1][digit])
-		}
-	}
-
-	return ccw
-}
-
 // --- H3 index rotation ---
 
 // rotate60ccw returns c with every resolution digit rotated 60°
@@ -605,19 +635,41 @@ func (c Cell) rotate60ccw() Cell {
 	return c
 }
 
-// rotate60ccwBy returns c rotated 60° counterclockwise rotations times about its
-// base cell center, walking the digits once. rotations must be in [1, 6);
-// callers skip the call when there is nothing to rotate, since most neighbor
-// steps have no base-cell rotation and this function is too large to inline.
-func (c Cell) rotate60ccwBy(rotations int) Cell {
-	table := &digitRotate60ccw[rotations]
+// digitLowBits has the lowest bit of each of the fifteen resolution digits set.
+const digitLowBits = h3Init / digitMask
 
-	res := c.Resolution()
-	for r := 1; r <= res; r++ {
-		c = c.setIndexDigit(r, table[indexDigit(c, r)])
+// rotate60ccwBy returns c rotated 60° counterclockwise rotations times about its
+// base cell center, rotating every digit at once. rotations must be in [0, 6).
+//
+// Counterclockwise the six directions are K (001), IK (101), I (100), IJ (110),
+// J (010) and JK (011): each axis is one bit, and a direction between two axes
+// is both of their bits. So a half turn complements a digit, and a third of a
+// turn cycles its three bits. Any number of sixths of a turn is a half turn or
+// not, by its parity, and zero, one or two cycles, by its remainder modulo 3.
+//
+// The center digit and the 7 that fills the unused resolutions are unchanged
+// by a cycle, and are left out of the complement.
+func (c Cell) rotate60ccwBy(rotations int) Cell {
+	const cycles = 3
+
+	digits := c & h3Init
+
+	if rotations%2 == 1 {
+		anyBit := digits | digits>>1 | digits>>2
+		allBits := digits & (digits >> 1) & (digits >> 2)
+		digits ^= (anyBit &^ allBits & digitLowBits) * digitMask
 	}
 
-	return c
+	switch rotations % cycles {
+	case 1:
+		// K to J to I to K: each bit moves up one place, the top to the bottom.
+		digits = digits<<1&(digitLowBits<<1|digitLowBits<<2) | digits>>2&digitLowBits
+	case 2:
+		// K to I to J to K: each bit moves down one place, the bottom to the top.
+		digits = digits<<2&(digitLowBits<<2) | digits>>1&(digitLowBits|digitLowBits<<1)
+	}
+
+	return c&^h3Init | digits
 }
 
 // rotate60cw returns c with every resolution digit rotated 60° clockwise,
@@ -711,19 +763,17 @@ const (
 	aperture = 7
 )
 
-// digitStep is one entry of digitSteps: the digits of digitStepResolutions
-// consecutive resolutions, and the part of the axial coordinate they account
-// for.
-type digitStep struct {
-	// digits holds the digits as they sit in an index, the finest resolution
-	// in the lowest bits.
-	digits uint16
-	// offsetI and offsetJ are the coordinate, in the grid of the finest
-	// resolution, of the cell relative to the center of its ancestor
-	// digitStepResolutions coarser. Subtracting them leaves an exact multiple
-	// of digitStepModulus.
-	offsetI, offsetJ int8
-}
+// digitStep is one entry of digitSteps. Its low digitStepBits bits are the
+// digits of digitStepResolutions consecutive resolutions as they sit in an
+// index, the finest resolution lowest. The next two bits are the carries on
+// the i and j axes: the coordinate of the ancestor digitStepResolutions
+// coarser, for the residue in [0, digitStepModulus) on each axis, which is 0 or
+// 1. The ancestor of any other coordinate with that residue is the carry plus
+// the coordinate divided by digitStepModulus, rounded down.
+type digitStep uint16
+
+// digitStepBits is the number of bits the digits of one digitStep take.
+const digitStepBits = digitStepResolutions * perDigitOffset
 
 // digitSteps maps an axial coordinate, reduced modulo digitStepModulus on each
 // axis, to its digitStep. The first index is 1 when the finest of the
@@ -763,35 +813,52 @@ func buildDigitSteps() (steps [2][digitStepModulus * digitStepModulus]digitStep)
 				digits |= child.sub(center).toDigit() << (i * perDigitOffset)
 			}
 
-			steps[class][index] = digitStep{
-				digits:  uint16(digits),
-				offsetI: int8(start.i - digitStepModulus*(ancestor.i-ancestor.k)), //nolint:gosec // within the ancestor's cell, far below 127
-				offsetJ: int8(start.j - digitStepModulus*(ancestor.j-ancestor.k)), //nolint:gosec // within the ancestor's cell, far below 127
-			}
+			carryI := ancestor.i - ancestor.k
+			carryJ := ancestor.j - ancestor.k
+
+			steps[class][index] = digitStep(digits | carryI<<digitStepBits | carryJ<<(digitStepBits+1)) //nolint:gosec // 14 bits
 		}
 	}
 
 	return steps
 }
 
-// digitStepResidue returns value modulo digitStepModulus, in [0,
-// digitStepModulus) for negative values too.
-func digitStepResidue(value int) int {
-	residue := value % digitStepModulus
-
-	return residue + digitStepModulus&(residue>>(bits.UintSize-1))
+// digitStepQuotient returns value divided by digitStepModulus, rounded down.
+func digitStepQuotient(value int) int {
+	// Division truncates toward zero, so a negative value is first moved down
+	// by one less than the modulus.
+	return (value - (digitStepModulus-1)&(value>>(bits.UintSize-1))) / digitStepModulus
 }
 
-// digitStep returns the digits of the digitStepResolutions resolutions ending
-// at the one c is a coordinate of, and the coordinate of the ancestor at the
-// resolution above them. classIII is 1 when c's resolution is Class III and 0
-// when it is Class II.
-func (c coordAxial) digitStep(classIII int) (int, coordAxial) {
-	step := &digitSteps[classIII][digitStepModulus*digitStepResidue(c.i)+digitStepResidue(c.j)]
+// digitStep returns the digitStep of c, a coordinate at a resolution whose
+// class classIII gives: 1 for Class III and 0 for Class II. It also returns c
+// divided by digitStepModulus, rounded down, which the step's carries turn into
+// the ancestor.
+//
+// The quotient does not wait for the table, so the next step's division starts
+// one addition after this step's lookup.
+func (c coordAxial) digitStep(classIII int) (digitStep, coordAxial) {
+	quotient := coordAxial{i: digitStepQuotient(c.i), j: digitStepQuotient(c.j)}
 
-	return int(step.digits), coordAxial{
-		i: (c.i - int(step.offsetI)) / digitStepModulus,
-		j: (c.j - int(step.offsetJ)) / digitStepModulus,
+	// What is left of each axis is in [0, digitStepModulus).
+	residueI := c.i - digitStepModulus*quotient.i
+	residueJ := c.j - digitStepModulus*quotient.j
+
+	return digitSteps[classIII][digitStepModulus*residueI+residueJ], quotient
+}
+
+// digits returns the step's digits as they sit in an index, the finest
+// resolution in the lowest bits.
+func (s digitStep) digits() Cell {
+	return Cell(s) & (1<<digitStepBits - 1)
+}
+
+// ancestor returns the coordinate digitStepResolutions coarser than the one the
+// step was looked up for, given that coordinate's quotient.
+func (s digitStep) ancestor(quotient coordAxial) coordAxial {
+	return coordAxial{
+		i: quotient.i + int(s>>digitStepBits&1),
+		j: quotient.j + int(s>>(digitStepBits+1)),
 	}
 }
 
@@ -844,23 +911,21 @@ func (fijk faceIJK) toH3(res int) (Cell, error) {
 	digitRes := res
 
 	for ; digitRes >= digitStepResolutions; digitRes -= digitStepResolutions {
-		var digits int
-
-		digits, axial = axial.digitStep(digitRes % 2)
+		step, quotient := axial.digitStep(digitRes % 2)
+		axial = step.ancestor(quotient)
 		shift := (MaxResolution - digitRes) * perDigitOffset
-		cell = cell&^(Cell(1<<(digitStepResolutions*perDigitOffset)-1)<<shift) | Cell(digits)<<shift
+		cell = cell&^(Cell(1<<digitStepBits-1)<<shift) | step.digits()<<shift
 	}
 
 	if digitRes > 0 {
 		// Fewer digits remain than a step holds. The center descendant at
 		// resolution digitStepResolutions has the same ancestors, and digits
 		// of zero below digitRes, so take its step and drop those.
-		var digits int
-
-		digits, axial = axial.centerDescendant(digitRes).digitStep(0)
-		digits >>= (digitStepResolutions - digitRes) * perDigitOffset
+		step, quotient := axial.centerDescendant(digitRes).digitStep(0)
+		axial = step.ancestor(quotient)
+		digits := step.digits() >> ((digitStepResolutions - digitRes) * perDigitOffset)
 		shift := (MaxResolution - digitRes) * perDigitOffset
-		cell = cell&^(Cell(1<<(digitRes*perDigitOffset)-1)<<shift) | Cell(digits)<<shift
+		cell = cell&^(Cell(1<<(digitRes*perDigitOffset)-1)<<shift) | digits<<shift
 	}
 
 	baseCoord := coordIJK{i: axial.i, j: axial.j}.normalize()
