@@ -365,19 +365,22 @@ type ResolutionDigestsRecord struct {
 	Digests map[string]string `json:"digests"`
 }
 
-// BaseCellDigestsRecord holds the same digests restricted to the cells of
-// one base cell, so a mismatch is localised to that subtree.
+// SampleDigestsRecord holds the per-cell stream digests over the first Count
+// subjects sampled at a resolution too fine to enumerate.
 //
 //nolint:govet // field order is the JSON key order given in README.md
-type BaseCellDigestsRecord struct {
-	// Res is the resolution whose cells are enumerated.
+type SampleDigestsRecord struct {
+	// Res is the resolution the subjects are sampled at.
 	Res int `json:"res"`
-	// BaseCell is the base cell whose descendants are enumerated.
-	BaseCell int `json:"baseCell"`
-	// Count is the number of cells at Res under BaseCell.
+	// Count is how many subjects the digests cover.
 	Count int64 `json:"count"`
 	// Digests maps each stream to its lowercase hex SHA-256.
 	Digests map[string]string `json:"digests"`
+}
+
+// subject names the record by its resolution and subject count.
+func (r SampleDigestsRecord) subject() string {
+	return strconv.Itoa(r.Res) + "/" + strconv.FormatInt(r.Count, 10)
 }
 
 // PatternsDigestsRecord holds the validity digest over the first Count
@@ -519,11 +522,6 @@ func (r DistanceRecord) subject() string { return r.Index + "/" + r.Target }
 
 // subject returns the resolution.
 func (r FloatResolutionRecord) subject() string { return strconv.Itoa(r.Res) }
-
-// subject returns the resolution and base cell.
-func (r BaseCellDigestsRecord) subject() string {
-	return strconv.Itoa(r.Res) + "/" + strconv.Itoa(r.BaseCell)
-}
 
 // errorNames maps the h3 errors to the H3Error enum names used in record
 // files.
