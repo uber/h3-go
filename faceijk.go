@@ -114,9 +114,10 @@ func buildFaceGrid() (grid [faceGridSize][faceGridSize][faceGridSize]uint32) {
 // faceGridIndex returns the index along one axis of the faceGrid box that
 // holds coordinate, a component of a unit vector.
 func faceGridIndex(coordinate float64) int {
-	// A component of 1 lands one past the end, and one that is not a number
-	// lands anywhere.
-	return min(int(uint((coordinate+1)*(faceGridSize/2))), faceGridSize-1)
+	// A component of 1 lands one past the end. One that is not a number
+	// converts to a different integer on each architecture, some of them
+	// negative, so the index is held to the grid at both ends.
+	return max(0, min(int((coordinate+1)*(faceGridSize/2)), faceGridSize-1))
 }
 
 // closestFace returns the icosahedron face whose center is nearest to the unit
