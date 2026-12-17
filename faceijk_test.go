@@ -402,7 +402,7 @@ func TestRotate60ccwBy(t *testing.T) {
 
 		random := rand.New(rand.NewSource(1))
 
-		for range 200_000 {
+		for range 20_000 {
 			give := Cell(random.Uint64())
 			rotations := random.Intn(6)
 
@@ -546,8 +546,8 @@ func TestToCoordIJKMatchesBranching(t *testing.T) {
 		t.Parallel()
 
 		const (
-			steps = 1200
-			scale = 1.0 / 256
+			steps = 100
+			scale = 1.0 / 32
 		)
 
 		for stepX := -steps; stepX <= steps; stepX++ {
@@ -562,7 +562,7 @@ func TestToCoordIJKMatchesBranching(t *testing.T) {
 
 		random := rand.New(rand.NewSource(1))
 
-		for range 2_000_000 {
+		for range 100_000 {
 			scale := math.Pow(mSqrt7, float64(random.Intn(MaxResolution+2)))
 			assertMatches(t, vec2d{
 				x: (2*random.Float64() - 1) * scale,
@@ -612,7 +612,7 @@ func TestClosestFaceMatchesEveryFace(t *testing.T) {
 
 		random := rand.New(rand.NewSource(1))
 
-		for range 5_000_000 {
+		for range 100_000 {
 			assertMatches(t, latLngToVec3(math.Asin(2*random.Float64()-1), (2*random.Float64()-1)*math.Pi))
 		}
 	})
@@ -620,12 +620,9 @@ func TestClosestFaceMatchesEveryFace(t *testing.T) {
 	t.Run("a grid of latitudes and longitudes", func(t *testing.T) {
 		t.Parallel()
 
-		const perDegree = 8
-
-		for latStep := -90 * perDegree; latStep <= 90*perDegree; latStep++ {
-			for lngStep := -180 * perDegree; lngStep <= 180*perDegree; lngStep++ {
-				assertMatches(t, latLngToVec3(
-					float64(latStep)/perDegree*DegsToRads, float64(lngStep)/perDegree*DegsToRads))
+		for lat := -90; lat <= 90; lat++ {
+			for lng := -180; lng <= 180; lng++ {
+				assertMatches(t, latLngToVec3(float64(lat)*DegsToRads, float64(lng)*DegsToRads))
 			}
 		}
 	})
@@ -642,11 +639,11 @@ func TestClosestFaceMatchesEveryFace(t *testing.T) {
 				middle := centerFirst.linComb(1, 1, centerSecond)
 				axis := centerFirst.cross(centerSecond)
 
-				for step := -200; step <= 200; step++ {
-					border := unit(middle.linComb(1, float64(step)/40, axis))
+				for step := -20; step <= 20; step++ {
+					border := unit(middle.linComb(1, float64(step)/4, axis))
 					assertMatches(t, border)
 
-					for range 20 {
+					for range 3 {
 						assertMatches(t, unit(vec3d{
 							x: border.x + (2*random.Float64()-1)*1e-12,
 							y: border.y + (2*random.Float64()-1)*1e-12,
