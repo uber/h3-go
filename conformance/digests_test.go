@@ -27,15 +27,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/uber/h3-go/v4"
 )
 
 // digestsMaxResEnv names the environment variable that raises the finest
-// resolution the digest tests enumerate. The files go to resolution 7, which
-// takes tens of minutes, so the default stops where a race-detector run
-// still takes seconds.
+// resolution the digest tests enumerate. The files go to resolution 8, which
+// takes hours, so the default stops where a race-detector run still takes
+// seconds.
 const digestsMaxResEnv = "H3_CONFORMANCE_DIGESTS_MAXRES"
 
 // defaultDigestsMaxRes is the finest resolution checked without the
@@ -77,33 +78,161 @@ func digestsMaxRes(t *testing.T) int {
 	return res
 }
 
-// baseCellDigests is one base cell's share of a resolution: its cell count
-// and its stream digests.
-type baseCellDigests struct {
-	count   int64
-	digests map[string]string
+// digestChunkStep is how many resolutions below a chunk's ancestor the cells
+// of one chunk are: a chunk of the grid is the descendants of one cell that
+// much coarser, at most 2,401 cells, so that the text of the chunks being
+// computed at once stays small.
+const digestChunkStep = 4
+
+// chunkText is the text one chunk of cells adds to each stream.
+type chunkText struct {
+	text  map[string][]byte
+	err   error
+	count int
 }
 
-// digestBaseCell enumerates the cells of res under base, sorted, and runs
-// every stream over them.
-func digestBaseCell(base h3.Cell, res int) (baseCellDigests, error) {
-	cells, err := base.Children(res)
-	if err != nil {
-		return baseCellDigests{}, fmt.Errorf("Children(%s, %d): %w", base, res, err)
+// chunkStreams runs every stream over the cells a chunk yields. A call the
+// stream definition does not allow to fail is reported as an error rather
+// than a panic.
+func chunkStreams(cells func() []h3.Cell, res int, names []string) (part chunkText) {
+	defer func() {
+		if failure := recover(); failure != nil {
+			part = chunkText{err: fmt.Errorf("stream computation failed: %v", failure)}
+		}
+	}()
+
+	writer := &lineWriter{text: make(map[string][]byte, len(names))}
+	chunk := cells()
+
+	for _, cell := range chunk {
+		digestCell(writer, cell, res)
 	}
 
-	slices.Sort(cells)
-
-	digests, err := digestStreams(cells, res)
-	if err != nil {
-		return baseCellDigests{}, err
-	}
-
-	return baseCellDigests{count: int64(len(cells)), digests: digests}, nil
+	return chunkText{text: writer.text, count: len(chunk)}
 }
 
-// TestResolutionDigests derives each resolution's digests from its 122 base
-// cells, computed in parallel, and compares them with the record.
+// digestChunks runs every stream over the cells of numChunks consecutive
+// chunks and returns how many cells there were and the hex digest of each
+// stream by name. A stream's digest is over its whole text in chunk order, so
+// the text of the chunks is computed in parallel and hashed in order, the
+// streams of a chunk side by side.
+func digestChunks(res, numChunks int, chunk func(index int) []h3.Cell) (int64, map[string]string, error) {
+	names := streamsAt(res)
+	hashes := make(map[string]hash.Hash, len(names))
+
+	for _, name := range names {
+		hashes[name] = sha256.New()
+	}
+
+	// Each chunk is a future, queued in order; the queue's capacity bounds
+	// how many are computed ahead of the hashing.
+	futures := make(chan chan chunkText, 2*runtime.GOMAXPROCS(0))
+
+	var failed atomic.Bool
+
+	go func() {
+		defer close(futures)
+
+		for index := range numChunks {
+			future := make(chan chunkText, 1)
+			futures <- future
+
+			go func() {
+				if failed.Load() {
+					future <- chunkText{}
+
+					return
+				}
+
+				future <- chunkStreams(func() []h3.Cell { return chunk(index) }, res, names)
+			}()
+		}
+	}()
+
+	var (
+		count int64
+		err   error
+	)
+
+	for future := range futures {
+		part := <-future
+
+		// After a failure the remaining futures are only drained.
+		if err != nil {
+			continue
+		}
+
+		if part.err != nil {
+			err = part.err
+
+			failed.Store(true)
+
+			continue
+		}
+
+		count += int64(part.count)
+
+		var wait sync.WaitGroup
+
+		for name, text := range part.text {
+			wait.Add(1)
+
+			go func() {
+				defer wait.Done()
+
+				hashes[name].Write(text)
+			}()
+		}
+
+		wait.Wait()
+	}
+
+	if err != nil {
+		return 0, nil, err
+	}
+
+	digests := make(map[string]string, len(names))
+	for name, digest := range hashes {
+		digests[name] = hex.EncodeToString(digest.Sum(nil))
+	}
+
+	return count, digests, nil
+}
+
+// digestResolution runs every stream over every cell of a resolution in
+// ascending order, which is base-cell order and then digit order.
+func digestResolution(res int) (int64, map[string]string, error) {
+	chunkRes := max(0, res-digestChunkStep)
+
+	baseCells, err := h3.Res0Cells()
+	if err != nil {
+		return 0, nil, fmt.Errorf("Res0Cells(): %w", err)
+	}
+
+	slices.Sort(baseCells)
+
+	var ancestors []h3.Cell
+
+	for _, base := range baseCells {
+		cells, err := base.Children(chunkRes)
+		if err != nil {
+			return 0, nil, fmt.Errorf("Children(%s, %d): %w", base, chunkRes, err)
+		}
+
+		slices.Sort(cells)
+		ancestors = append(ancestors, cells...)
+	}
+
+	return digestChunks(res, len(ancestors), func(index int) []h3.Cell {
+		cells := must(ancestors[index].Children(res))
+		slices.Sort(cells)
+
+		return cells
+	})
+}
+
+// TestResolutionDigests enumerates every cell of each resolution up to the
+// limit, in parallel, and compares the digest of each stream with the record.
 func TestResolutionDigests(t *testing.T) {
 	t.Parallel()
 
@@ -116,39 +245,11 @@ func TestResolutionDigests(t *testing.T) {
 			t.Skipf("resolution %d is above %s=%d", record.Res, digestsMaxResEnv, maxRes)
 		}
 
-		res0, err := h3.Res0Cells()
+		count, got, err := digestResolution(record.Res)
 		if err != nil {
-			t.Fatalf("Res0Cells(): %v", err)
+			t.Fatal(err)
 		}
 
-		parts := make([]baseCellDigests, len(res0))
-		errs := make([]error, len(res0))
-		slots := make(chan struct{}, runtime.GOMAXPROCS(0))
-
-		var wait sync.WaitGroup
-
-		for i, base := range res0 {
-			wait.Add(1)
-
-			go func() {
-				defer wait.Done()
-
-				slots <- struct{}{}
-				defer func() { <-slots }()
-
-				parts[i], errs[i] = digestBaseCell(base, record.Res)
-			}()
-		}
-
-		wait.Wait()
-
-		for i, err := range errs {
-			if err != nil {
-				t.Fatalf("base cell %d: %v", i, err)
-			}
-		}
-
-		count, got := combineBaseCells(parts, record.Res)
 		compareDigests(t, count, got, record.Count, record.Digests)
 	})
 }
@@ -181,61 +282,6 @@ func TestResolutionCounts(t *testing.T) {
 				t.Errorf("Pentagons(%d) contains %s, which is not a valid pentagon at that resolution", record.Res, pentagon)
 			}
 		}
-	})
-}
-
-// combineBaseCells derives a resolution's count and digests from its base
-// cells in order: per stream, the SHA-256 of the 122 hex digests
-// concatenated.
-func combineBaseCells(parts []baseCellDigests, res int) (int64, map[string]string) {
-	var count int64
-
-	hashes := map[string]hash.Hash{}
-	for _, name := range streamsAt(res) {
-		hashes[name] = sha256.New()
-	}
-
-	for _, part := range parts {
-		count += part.count
-
-		for name, h := range hashes {
-			h.Write([]byte(part.digests[name]))
-		}
-	}
-
-	out := make(map[string]string, len(hashes))
-	for name, h := range hashes {
-		out[name] = hex.EncodeToString(h.Sum(nil))
-	}
-
-	return count, out
-}
-
-// TestBaseCellDigests enumerates the cells under each base cell at each
-// resolution up to the limit and compares every stream digest.
-func TestBaseCellDigests(t *testing.T) {
-	t.Parallel()
-
-	maxRes := digestsMaxRes(t)
-
-	runGroup(t, "digests/baseCells", func(t *testing.T, record BaseCellDigestsRecord) {
-		t.Helper()
-
-		if record.Res > maxRes {
-			t.Skipf("resolution %d is above %s=%d", record.Res, digestsMaxResEnv, maxRes)
-		}
-
-		base, err := h3.ConstructCell(0, record.BaseCell, nil)
-		if err != nil {
-			t.Fatalf("ConstructCell(0, %d): %v", record.BaseCell, err)
-		}
-
-		part, err := digestBaseCell(base, record.Res)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		compareDigests(t, part.count, part.digests, record.Count, record.Digests)
 	})
 }
 
@@ -274,10 +320,10 @@ func streamsAt(res int) []string {
 	return slices.DeleteFunc(slices.Clone(streams), func(name string) bool { return name == "polygons" })
 }
 
-// lineWriter builds one text line and feeds it to a stream's hash.
+// lineWriter builds one text line and appends it to a stream's text.
 type lineWriter struct {
-	hashes map[string]hash.Hash
-	line   strings.Builder
+	text map[string][]byte
+	line strings.Builder
 }
 
 // start begins a line with the subject cell.
@@ -295,6 +341,17 @@ func (w *lineWriter) field(text string) {
 // index appends an index's canonical string.
 func (w *lineWriter) index(index interface{ String() string }) {
 	w.field(index.String())
+}
+
+// indexResult appends an index's canonical string, or the error's name.
+func (w *lineWriter) indexResult(index interface{ String() string }, err error) {
+	if err != nil {
+		w.field(ErrorName(err))
+
+		return
+	}
+
+	w.index(index)
 }
 
 // integer appends a decimal integer.
@@ -325,39 +382,10 @@ func (w *lineWriter) cellSet(cells []h3.Cell) []h3.Cell {
 	return cells
 }
 
-// finish terminates the line and feeds it to the named stream.
+// finish terminates the line and appends it to the named stream.
 func (w *lineWriter) finish(stream string) {
 	w.line.WriteByte('\n')
-	w.hashes[stream].Write([]byte(w.line.String()))
-}
-
-// digestStreams runs every stream over the sorted cells and returns the hex
-// digests by stream name. A call the stream definition does not allow to
-// fail is reported as an error rather than a panic.
-func digestStreams(cells []h3.Cell, res int) (digests map[string]string, err error) {
-	names := streamsAt(res)
-
-	writer := &lineWriter{hashes: map[string]hash.Hash{}}
-	for _, name := range names {
-		writer.hashes[name] = sha256.New()
-	}
-
-	defer func() {
-		if failure := recover(); failure != nil {
-			digests, err = nil, fmt.Errorf("stream computation failed: %v", failure)
-		}
-	}()
-
-	for _, cell := range cells {
-		digestCell(writer, cell, res)
-	}
-
-	out := make(map[string]string, len(names))
-	for name, h := range writer.hashes {
-		out[name] = hex.EncodeToString(h.Sum(nil))
-	}
-
-	return out, nil
+	w.text[stream] = append(w.text[stream], w.line.String()...)
 }
 
 // digestCell appends one cell's line to every stream.
@@ -376,8 +404,8 @@ func digestCell(w *lineWriter, cell h3.Cell, res int) {
 	w.finish("parents")
 
 	w.start(cell)
-	w.index(must(cell.CenterChild(res + 1)))
-	w.integer(must(cell.ChildrenSize(res + 1)))
+	w.indexResult(cell.CenterChild(res + 1))
+	w.result(cell.ChildrenSize(res + 1))
 
 	pos := must(cell.ChildPos(0))
 	w.integer(pos)
@@ -486,9 +514,13 @@ func digestCell(w *lineWriter, cell h3.Cell, res int) {
 
 	w.start(cell)
 
-	children := must(cell.Children(res + 1))
-	slices.Sort(children)
-	w.cellSet(must(h3.CompactCells(children[:len(children)-1])))
+	if children, err := cell.Children(res + 1); err != nil {
+		w.field(ErrorName(err))
+	} else {
+		slices.Sort(children)
+		w.cellSet(must(h3.CompactCells(children[:len(children)-1])))
+	}
+
 	w.finish("compact")
 
 	w.start(cell)
@@ -544,7 +576,7 @@ func wrapDegrees(lng float64) float64 {
 }
 
 // must panics on an error from a call that the stream definition does not
-// allow to fail; digestStreams turns the panic into an error.
+// allow to fail; chunkStreams turns the panic into an error.
 func must[T any](value T, err error) T {
 	if err != nil {
 		panic(err)

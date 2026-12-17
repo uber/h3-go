@@ -1,7 +1,8 @@
 name: Nightly
 
 # Runs the whole module once a day at the depths that are too slow for every
-# push: conformance digests through resolution 7, the exhaustive invariants
+# push: conformance digests through resolution 8 and over a million sampled
+# cells at each resolution from 9 through 15, the exhaustive invariants
 # through resolution 3, the exact projection check through resolution 4 and
 # the ten-million validity patterns, on linux-amd64, linux-arm64 and macOS,
 # so that the implementation is exercised on every platform the reference
@@ -43,8 +44,9 @@ jobs:
           go-version: 1.26
       - name: deep-tests
         env:
-          H3_CONFORMANCE_DIGESTS_MAXRES: 7
+          H3_CONFORMANCE_DIGESTS_MAXRES: 8
           H3_CONFORMANCE_PATTERNS_MAXCOUNT: 10000000
+          H3_CONFORMANCE_SAMPLES_MAXCOUNT: 1000000
           H3_INVARIANTS_MAXRES: 3
           H3_EXACT_PROJECTION_MAXRES: 4
         run: |

@@ -14,18 +14,37 @@
  * limitations under the License.
  */
 /** @file
- * @brief Generates the H3 conformance suite from the C library.
+ * @brief Generates the H3 conformance suite.
  *
- *  usage: `gen -o <out-dir> -v <h3-version> [-s <seed>]`
+ *  usage: `gen -o <out-dir> [-s <seed>] [-g <group>]...`
+ *         `gen -o <out-dir> [-s <seed>] --manifest`
+ *         `gen --digest-text <stream> <res> [<first> <last>]`
+ *         `gen [-s <seed>] --sample-text <stream> <res> <count>`
+ *         `gen [-s <seed>] --pattern-text <count>`
  *
- *  Writes `<out-dir>/manifest.json` and one newline-delimited JSON record file
- *  per group under `<out-dir>`. Every expected value is the library's own
- *  answer. The sampling procedure, including the pseudo-random source and the
- *  order of draws, is specified in the suite README; two generators that
+ *  The first form writes one newline-delimited JSON record file per group
+ *  under `<out-dir>`; the group directories must already exist.
+ *  Every expected value is the library's own answer. The format and the
+ *  sampling procedure, including the pseudo-random source and the order of
+ *  draws, are specified in README.md; two generators that
  *  follow it produce byte-identical files from the same seed.
  *
- *  The program depends only on the public H3 API and the C standard library,
- *  so it builds unchanged as a testapp in the H3 repository.
+ *  `-g` restricts the run to one group (`inspection`) or one file
+ *  (`floats/cells.jsonl`) and may be repeated.
+ *
+ *  `--manifest` writes `<out-dir>/manifest.json` for the record files named
+ *  on stdin, one `<sha256>  <path>` line each as `sha256sum` or
+ *  `cmake -E sha256sum` print them from `<out-dir>`. `--digest-text` and
+ *  `--pattern-text` write the text of one digest stream to stdout, to be
+ *  piped into `sha256sum`: one stream at one resolution, optionally limited
+ *  to a range of base cells, or the first `<count>` validity patterns.
+ *  `--sample-text` does the same for the first `<count>` sampled subjects of
+ *  a resolution too fine to enumerate. digests.sh assembles the digests
+ *  group from them.
+ *
+ *  The program depends only on the public H3 API and the C standard
+ *  library, so the files it writes can be reproduced from any build of the
+ *  library.
  */
 
 #include <inttypes.h>
@@ -34,6 +53,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 #include "h3api.h"
 
@@ -73,13 +97,14 @@
 #define REGIONS_MAX_RES 13
 #define REGIONS_PENTAGON_STEP 4
 #define REGIONS_CELLS_PER_RES 3
-#define DIGESTS_MAX_RES 6
-#define DIGESTS_SLICE_MAX_RES 7
+#define DIGESTS_MAX_RES 8
 #define POLYGONS_MAX_RES 2
 #define POLYGONS_FILL_STEP 2
 #define NUM_CONTAINMENT_MODES 4
 #define PATTERN_KINDS 8
-#define PATTERN_TIERS 3
+#define SAMPLES_MIN_RES 9
+#define SAMPLES_PENTAGON_DISK 3
+#define SAMPLE_KINDS 8
 #define FLOATS_INTERIOR 0.5
 #define FLOATS_DRAWS_PER_CELL 2
 #define FLOATS_ANTIPODE_MARGIN 1e-3
@@ -92,13 +117,16 @@
 #define NUM_VERTEX_NUMBERS 6
 
 static const char *const H3_ERROR_NAMES[] = {
-    "E_SUCCESS",        "E_FAILED",           "E_DOMAIN",
-    "E_LATLNG_DOMAIN",  "E_RES_DOMAIN",       "E_CELL_INVALID",
-    "E_DIR_EDGE_INVALID", "E_UNDIR_EDGE_INVALID", "E_VERTEX_INVALID",
-    "E_PENTAGON",       "E_DUPLICATE_INPUT",  "E_NOT_NEIGHBORS",
-    "E_RES_MISMATCH",   "E_MEMORY_ALLOC",     "E_MEMORY_BOUNDS",
-    "E_OPTION_INVALID", "E_INDEX_INVALID",    "E_BASE_CELL_DOMAIN",
-    "E_DIGIT_DOMAIN",   "E_DELETED_DIGIT",
+    "E_SUCCESS",          "E_FAILED",
+    "E_DOMAIN",           "E_LATLNG_DOMAIN",
+    "E_RES_DOMAIN",       "E_CELL_INVALID",
+    "E_DIR_EDGE_INVALID", "E_UNDIR_EDGE_INVALID",
+    "E_VERTEX_INVALID",   "E_PENTAGON",
+    "E_DUPLICATE_INPUT",  "E_NOT_NEIGHBORS",
+    "E_RES_MISMATCH",     "E_MEMORY_ALLOC",
+    "E_MEMORY_BOUNDS",    "E_OPTION_INVALID",
+    "E_INDEX_INVALID",    "E_BASE_CELL_DOMAIN",
+    "E_DIGIT_DOMAIN",     "E_DELETED_DIGIT",
 };
 
 /* Hand-picked inputs included regardless of seed. */
@@ -120,12 +148,13 @@ static void fail(const char *message) {
 
 static void must(H3Error err) {
     if (err) {
-        fprintf(stderr, "gen: unexpected H3 error %s\n", H3_ERROR_NAMES[err]);
+        fprintf(stderr, "gen: unexpected H3 error %s\n",
+                H3_ERROR_NAMES[err]);
         exit(1);
     }
 }
 
-/* ---- pseudo-random source (README, "Pseudo-random source") ---- */
+/* ---- pseudo-random source (README.md, "Pseudo-random source") ---- */
 
 typedef struct {
     uint64_t state;
@@ -139,14 +168,19 @@ static uint64_t draw(Splitmix64 *rng) {
     return z ^ (z >> 31);
 }
 
-static int drawN(Splitmix64 *rng, int n) { return (int)(draw(rng) % (uint64_t)n); }
+static int drawN(Splitmix64 *rng, int n) {
+    return (int)(draw(rng) % (uint64_t)n);
+}
 
-/* ---- index construction (README, "Index construction") ---- */
+/* ---- index construction (README.md, "Index construction") ---- */
 
-static unsigned digitShift(int r) { return (unsigned)((MAX_RES - r) * DIGIT_BITS); }
+static unsigned digitShift(int r) {
+    return (unsigned)((MAX_RES - r) * DIGIT_BITS);
+}
 
 static uint64_t buildIndex(int mode, int res, int baseCell, const int *digits) {
-    uint64_t index = (uint64_t)mode << MODE_OFFSET | (uint64_t)res << RES_OFFSET |
+    uint64_t index = (uint64_t)mode << MODE_OFFSET |
+                     (uint64_t)res << RES_OFFSET |
                      (uint64_t)baseCell << BASE_CELL_OFFSET;
     for (int r = 1; r <= MAX_RES; r++) {
         uint64_t digit = r <= res ? (uint64_t)digits[r - 1] : DIGIT_MASK;
@@ -155,7 +189,8 @@ static uint64_t buildIndex(int mode, int res, int baseCell, const int *digits) {
     return index;
 }
 
-static uint64_t setField(uint64_t index, unsigned offset, unsigned width, uint64_t value) {
+static uint64_t setField(uint64_t index, unsigned offset, unsigned width,
+                         uint64_t value) {
     uint64_t mask = ((UINT64_C(1) << width) - 1) << offset;
     return (index & ~mask) | ((value << offset) & mask);
 }
@@ -172,7 +207,7 @@ static uint64_t drawCell(Splitmix64 *rng, int res) {
 static uint64_t drawValidCell(Splitmix64 *rng, int res) {
     for (;;) {
         uint64_t index = drawCell(rng, res);
-        if (isValidCell(index)) {
+        if (H3_EXPORT(isValidCell)(index)) {
             return index;
         }
     }
@@ -219,25 +254,32 @@ static void sortAndDedup(IndexList *list) {
     list->len = out;
 }
 
-/* ---- inspection group sampling (README, "inspection/cells.jsonl") ---- */
+/* ---- inspection group sampling (README.md, "inspection/cells.jsonl")
+ * ---- */
 
-static void pushMutations(IndexList *list, Splitmix64 *rng, int res, uint64_t base) {
+static void pushMutations(IndexList *list, Splitmix64 *rng, int res,
+                          uint64_t base) {
     push(list, setField(base, MODE_OFFSET, 4, (uint64_t)drawN(rng, NUM_MODES)));
-    push(list, setField(base, RESERVED_OFFSET, 3, (uint64_t)(1 + drawN(rng, (int)DIGIT_MASK))));
+    push(list, setField(base, RESERVED_OFFSET, 3,
+                        (uint64_t)(1 + drawN(rng, (int)DIGIT_MASK))));
     push(list, base | HIGH_BIT);
     push(list, setField(base, BASE_CELL_OFFSET, 7,
-                        (uint64_t)(NUM_BASE_CELLS + drawN(rng, 128 - NUM_BASE_CELLS))));
+                        (uint64_t)(NUM_BASE_CELLS +
+                                   drawN(rng, 128 - NUM_BASE_CELLS))));
     if (res > 0) {
-        push(list, setField(base, digitShift(1 + drawN(rng, res)), DIGIT_BITS, DIGIT_MASK));
+        push(list, setField(base, digitShift(1 + drawN(rng, res)), DIGIT_BITS,
+                            DIGIT_MASK));
     }
     if (res < MAX_RES) {
         int position = res + 1 + drawN(rng, MAX_RES - res);
-        push(list, setField(base, digitShift(position), DIGIT_BITS, (uint64_t)drawN(rng, NUM_DIGITS)));
+        push(list, setField(base, digitShift(position), DIGIT_BITS,
+                            (uint64_t)drawN(rng, NUM_DIGITS)));
     }
 }
 
 static void sampleInspection(IndexList *list, Splitmix64 *rng) {
-    for (size_t i = 0; i < sizeof FIXED_INDEXES / sizeof FIXED_INDEXES[0]; i++) {
+    for (size_t i = 0; i < sizeof FIXED_INDEXES / sizeof FIXED_INDEXES[0];
+         i++) {
         push(list, FIXED_INDEXES[i]);
     }
 
@@ -247,7 +289,7 @@ static void sampleInspection(IndexList *list, Splitmix64 *rng) {
 
     for (int res = 1; res <= MAX_RES; res++) {
         H3Index pentagons[NUM_PENTAGONS];
-        must(getPentagons(res, pentagons));
+        must(H3_EXPORT(getPentagons)(res, pentagons));
         for (int i = 0; i < NUM_PENTAGONS; i++) {
             push(list, pentagons[i]);
         }
@@ -269,8 +311,8 @@ static void sampleInspection(IndexList *list, Splitmix64 *rng) {
         for (int i = 0; i < INDEX_BASES_PER_RES; i++) {
             H3Index cell = drawValidCell(rng, res);
             H3Index edges[NUM_HEX_EDGES], vertexes[NUM_HEX_EDGES];
-            must(originToDirectedEdges(cell, edges));
-            must(cellToVertexes(cell, vertexes));
+            must(H3_EXPORT(originToDirectedEdges)(cell, edges));
+            must(H3_EXPORT(cellToVertexes)(cell, vertexes));
             for (int j = 0; j < DRAWS_PER_INDEX_BASE; j++) {
                 H3Index edge = edges[drawN(rng, NUM_HEX_EDGES)];
                 if (edge) {
@@ -298,7 +340,7 @@ static void sampleInspection(IndexList *list, Splitmix64 *rng) {
 /* printIndexBare prints the canonical string form without quotes. */
 static void printIndexBare(FILE *out, H3Index h) {
     char buf[MAX_INDEX_LEN];
-    must(h3ToString(h, buf, sizeof buf));
+    must(H3_EXPORT(h3ToString)(h, buf, sizeof buf));
     fputs(buf, out);
 }
 
@@ -312,32 +354,34 @@ static void printError(FILE *out, H3Error err) {
     fprintf(out, "{\"err\":\"%s\"}", H3_ERROR_NAMES[err]);
 }
 
-static void printBool(FILE *out, int value) { fputs(value ? "true" : "false", out); }
+static void printBool(FILE *out, int value) {
+    fputs(value ? "true" : "false", out);
+}
 
 static void writeInspectionRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
-    int res = getResolution(h);
-    int baseCell = getBaseCellNumber(h);
+    int res = H3_EXPORT(getResolution)(h);
+    int baseCell = H3_EXPORT(getBaseCellNumber)(h);
 
     fputs("{\"index\":", out);
     printIndex(out, h);
     fprintf(out, ",\"res\":%d,\"baseCell\":%d,\"validCell\":", res, baseCell);
-    printBool(out, isValidCell(h));
+    printBool(out, H3_EXPORT(isValidCell)(h));
     fputs(",\"validIndex\":", out);
-    printBool(out, isValidIndex(h));
+    printBool(out, H3_EXPORT(isValidIndex)(h));
     fputs(",\"resClassIII\":", out);
-    printBool(out, isResClassIII(h));
+    printBool(out, H3_EXPORT(isResClassIII)(h));
     fputs(",\"pentagon\":", out);
-    printBool(out, isPentagon(h));
+    printBool(out, H3_EXPORT(isPentagon)(h));
 
     fputs(",\"faces\":", out);
     int faceCount;
-    must(maxFaceCount(h, &faceCount));
+    must(H3_EXPORT(maxFaceCount)(h, &faceCount));
     int *faces = calloc((size_t)faceCount, sizeof *faces);
     if (!faces) {
         fail("out of memory");
     }
-    H3Error faceErr = getIcosahedronFaces(h, faces);
+    H3Error faceErr = H3_EXPORT(getIcosahedronFaces)(h, faces);
     if (faceErr) {
         printError(out, faceErr);
     } else {
@@ -366,13 +410,14 @@ static void writeInspectionRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     int digits[MAX_RES];
     fputs(",\"digits\":[", out);
     for (int r = 1; r <= MAX_RES; r++) {
-        must(getIndexDigit(h, r, &digits[r - 1]));
+        must(H3_EXPORT(getIndexDigit)(h, r, &digits[r - 1]));
         fprintf(out, r > 1 ? ",%d" : "%d", digits[r - 1]);
     }
     fputs("],\"construct\":", out);
 
     H3Index constructed;
-    H3Error constructErr = constructCell(res, baseCell, digits, &constructed);
+    H3Error constructErr =
+        H3_EXPORT(constructCell)(res, baseCell, digits, &constructed);
     if (constructErr) {
         printError(out, constructErr);
     } else {
@@ -381,7 +426,7 @@ static void writeInspectionRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("}\n", out);
 }
 
-/* ---- valid-cell subjects (README, "Valid-cell subjects") ---- */
+/* ---- valid-cell subjects (README.md, "Valid-cell subjects") ---- */
 
 /* sampleCells emits every base cell, every pentagon at every resolution and
  * perRes seeded valid cells per resolution, sorted and deduplicated. */
@@ -392,7 +437,7 @@ static void sampleCells(IndexList *list, Splitmix64 *rng, int perRes) {
 
     for (int res = 1; res <= MAX_RES; res++) {
         H3Index pentagons[NUM_PENTAGONS];
-        must(getPentagons(res, pentagons));
+        must(H3_EXPORT(getPentagons)(res, pentagons));
         for (int i = 0; i < NUM_PENTAGONS; i++) {
             push(list, pentagons[i]);
         }
@@ -415,14 +460,14 @@ static void sampleTraversal(IndexList *list, Splitmix64 *rng) {
     sampleCells(list, rng, TRAVERSAL_CELLS_PER_RES);
 }
 
-/* diskSize is maxGridDiskSize(k) for small k. */
+/* diskSize is H3_EXPORT(maxGridDiskSize)(k) for small k. */
 static int diskSize(int k) { return 1 + 3 * k * (k + 1); }
 
 /* drawDiskTarget draws slots of the origin's k-disk, as gridDisk fills it,
  * until a non-zero one comes up. */
 static H3Index drawDiskTarget(Splitmix64 *rng, H3Index origin, int k) {
     H3Index disk[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
-    must(gridDisk(origin, k, disk));
+    must(H3_EXPORT(gridDisk)(origin, k, disk));
     for (;;) {
         H3Index target = disk[drawN(rng, diskSize(k))];
         if (target) {
@@ -432,7 +477,8 @@ static H3Index drawDiskTarget(Splitmix64 *rng, H3Index origin, int k) {
 }
 
 /* printIndexSequence prints indexes in the order given. */
-static void printIndexSequence(FILE *out, const H3Index *indexes, int64_t count) {
+static void printIndexSequence(FILE *out, const H3Index *indexes,
+                               int64_t count) {
     fputc('[', out);
     for (int64_t i = 0; i < count; i++) {
         if (i) {
@@ -480,7 +526,7 @@ static int64_t printIndexSet(FILE *out, H3Index *indexes, int64_t count) {
 
 static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
-    int res = getResolution(h);
+    int res = H3_EXPORT(getResolution)(h);
 
     fputs("{\"index\":", out);
     printIndex(out, h);
@@ -488,7 +534,7 @@ static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs(",\"parents\":[", out);
     for (int r = 0; r < res; r++) {
         H3Index parent;
-        must(cellToParent(h, r, &parent));
+        must(H3_EXPORT(cellToParent)(h, r, &parent));
         if (r) {
             fputc(',', out);
         }
@@ -497,7 +543,7 @@ static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("],\"centerChild\":", out);
 
     H3Index centerChild;
-    H3Error err = cellToCenterChild(h, res + 1, &centerChild);
+    H3Error err = H3_EXPORT(cellToCenterChild)(h, res + 1, &centerChild);
     if (err) {
         printError(out, err);
     } else {
@@ -506,7 +552,7 @@ static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
 
     fputs(",\"children\":", out);
     int64_t childCount;
-    err = cellToChildrenSize(h, res + 1, &childCount);
+    err = H3_EXPORT(cellToChildrenSize)(h, res + 1, &childCount);
     if (err) {
         printError(out, err);
     } else {
@@ -514,14 +560,14 @@ static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
         if (!children) {
             fail("out of memory");
         }
-        must(cellToChildren(h, res + 1, children));
+        must(H3_EXPORT(cellToChildren)(h, res + 1, children));
         printIndexSet(out, children, childCount);
         free(children);
     }
 
     fputs(",\"childPos\":", out);
     int64_t childPos;
-    err = cellToChildPos(h, 0, &childPos);
+    err = H3_EXPORT(cellToChildPos)(h, 0, &childPos);
     if (err) {
         printError(out, err);
     } else {
@@ -530,10 +576,11 @@ static void writeHierarchyRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("}\n", out);
 }
 
-/* ---- traversal group (README, "traversal/cells.jsonl") ---- */
+/* ---- traversal group (README.md, "traversal/cells.jsonl") ---- */
 
 /* printDiskSet prints gridDisk or gridRing output for k as a set. */
-static void printDiskSet(FILE *out, H3Index origin, int k, H3Error (*fn)(H3Index, int, H3Index *)) {
+static void printDiskSet(FILE *out, H3Index origin, int k,
+                         H3Error (*fn)(H3Index, int, H3Index *)) {
     H3Index cells[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
     must(fn(origin, k, cells));
     printIndexSet(out, cells, diskSize(k));
@@ -557,7 +604,7 @@ static void writeTraversalPair(FILE *out, H3Index h, H3Index target) {
 
     for (int k = 1; k <= MAX_DISK_K; k++) {
         fprintf(out, ",\"ring%d\":", k);
-        printDiskSet(out, h, k, gridRing);
+        printDiskSet(out, h, k, H3_EXPORT(gridRing));
     }
 
     fputs(",\"target\":", out);
@@ -565,7 +612,7 @@ static void writeTraversalPair(FILE *out, H3Index h, H3Index target) {
 
     fputs(",\"distance\":", out);
     int64_t distance;
-    H3Error err = gridDistance(h, target, &distance);
+    H3Error err = H3_EXPORT(gridDistance)(h, target, &distance);
     if (err) {
         printError(out, err);
     } else {
@@ -574,13 +621,13 @@ static void writeTraversalPair(FILE *out, H3Index h, H3Index target) {
 
     fputs(",\"path\":", out);
     int64_t pathSize;
-    err = gridPathCellsSize(h, target, &pathSize);
+    err = H3_EXPORT(gridPathCellsSize)(h, target, &pathSize);
     if (!err) {
         H3Index *path = calloc((size_t)pathSize, sizeof *path);
         if (!path) {
             fail("out of memory");
         }
-        err = gridPathCells(h, target, path);
+        err = H3_EXPORT(gridPathCells)(h, target, path);
         if (!err) {
             printIndexSequence(out, path, pathSize);
         }
@@ -592,7 +639,7 @@ static void writeTraversalPair(FILE *out, H3Index h, H3Index target) {
 
     fputs(",\"neighbor\":", out);
     int neighbor;
-    err = areNeighborCells(h, target, &neighbor);
+    err = H3_EXPORT(areNeighborCells)(h, target, &neighbor);
     if (err) {
         printError(out, err);
     } else {
@@ -601,7 +648,7 @@ static void writeTraversalPair(FILE *out, H3Index h, H3Index target) {
     fputs("}\n", out);
 }
 
-/* ---- unsafe group (README, "unsafe/cells.jsonl") ---- */
+/* ---- unsafe group (README.md, "unsafe/cells.jsonl") ---- */
 
 static void pushDisk(IndexList *list, H3Index h, int k);
 
@@ -613,7 +660,7 @@ static void sampleUnsafe(IndexList *list, Splitmix64 *rng) {
 
     for (int res = 0; res <= MAX_RES; res++) {
         H3Index pentagons[NUM_PENTAGONS];
-        must(getPentagons(res, pentagons));
+        must(H3_EXPORT(getPentagons)(res, pentagons));
         for (int i = 0; i < NUM_PENTAGONS; i++) {
             pushDisk(list, pentagons[i], MAX_DISK_K + 1);
         }
@@ -626,7 +673,8 @@ static void sampleUnsafe(IndexList *list, Splitmix64 *rng) {
  * succeeds, and its error otherwise. On success the cells it returned are, by
  * construction of the reference, exactly the safe traversal's, so they are
  * not repeated here. */
-static void printUnsafeOutcome(FILE *out, H3Index origin, int k, H3Error (*fn)(H3Index, int, H3Index *)) {
+static void printUnsafeOutcome(FILE *out, H3Index origin, int k,
+                               H3Error (*fn)(H3Index, int, H3Index *)) {
     H3Index cells[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
     H3Error err = fn(origin, k, cells);
     if (err) {
@@ -638,7 +686,8 @@ static void printUnsafeOutcome(FILE *out, H3Index origin, int k, H3Error (*fn)(H
 
 /* printUnsafeOutcomes prints the outcomes of one unsafe traversal for k 1 to
  * MAX_DISK_K as a sequence. */
-static void printUnsafeOutcomes(FILE *out, H3Index origin, H3Error (*fn)(H3Index, int, H3Index *)) {
+static void printUnsafeOutcomes(FILE *out, H3Index origin,
+                                H3Error (*fn)(H3Index, int, H3Index *)) {
     fputc('[', out);
     for (int k = 1; k <= MAX_DISK_K; k++) {
         if (k > 1) {
@@ -651,39 +700,40 @@ static void printUnsafeOutcomes(FILE *out, H3Index origin, H3Error (*fn)(H3Index
 
 /* writeUnsafeRecord writes whether gridDiskUnsafe and gridRingUnsafe succeed
  * for k 1 to MAX_DISK_K. gridDiskDistancesUnsafe is gridDiskUnsafe's
- * implementation and gridDisksUnsafe is a loop over it, so neither gets a key. */
+ * implementation and gridDisksUnsafe is a loop over it, so neither gets a key.
+ */
 static void writeUnsafeRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
     fputs("{\"index\":", out);
     printIndex(out, h);
     fputs(",\"diskUnsafe\":", out);
-    printUnsafeOutcomes(out, h, gridDiskUnsafe);
+    printUnsafeOutcomes(out, h, H3_EXPORT(gridDiskUnsafe));
     fputs(",\"ringUnsafe\":", out);
-    printUnsafeOutcomes(out, h, gridRingUnsafe);
+    printUnsafeOutcomes(out, h, H3_EXPORT(gridRingUnsafe));
     fputs("}\n", out);
 }
 
-/* ---- edges group (README, "edges/cells.jsonl") ---- */
+/* ---- edges group (README.md, "edges/cells.jsonl") ---- */
 
 static void writeEdgesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("{\"index\":", out);
     printIndex(out, h);
 
     H3Index edges[NUM_HEX_EDGES] = {0};
-    must(originToDirectedEdges(h, edges));
+    must(H3_EXPORT(originToDirectedEdges)(h, edges));
     fputs(",\"edges\":", out);
     int64_t count = printIndexSet(out, edges, NUM_HEX_EDGES);
 
     H3Index destinations[NUM_HEX_EDGES];
     for (int64_t i = 0; i < count; i++) {
-        must(getDirectedEdgeDestination(edges[i], &destinations[i]));
+        must(H3_EXPORT(getDirectedEdgeDestination)(edges[i], &destinations[i]));
     }
     fputs(",\"destinations\":", out);
     printIndexSequence(out, destinations, count);
 
     H3Index reverses[NUM_HEX_EDGES];
     for (int64_t i = 0; i < count; i++) {
-        must(reverseDirectedEdge(edges[i], &reverses[i]));
+        must(H3_EXPORT(reverseDirectedEdge)(edges[i], &reverses[i]));
     }
     fputs(",\"reverses\":", out);
     printIndexSequence(out, reverses, count);
@@ -691,7 +741,7 @@ static void writeEdgesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs(",\"vertexes\":[", out);
     for (int64_t i = 0; i < count; i++) {
         H3Index ends[2];
-        must(edgeToVertexes(edges[i], &ends[0], &ends[1]));
+        must(H3_EXPORT(edgeToVertexes)(edges[i], &ends[0], &ends[1]));
         if (i > 0) {
             fputc(',', out);
         }
@@ -705,7 +755,7 @@ static void writeEdgesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
 
     fputs(",\"edge\":", out);
     H3Index edge;
-    H3Error err = cellsToDirectedEdge(h, target, &edge);
+    H3Error err = H3_EXPORT(cellsToDirectedEdge)(h, target, &edge);
     if (err) {
         printError(out, err);
     } else {
@@ -714,7 +764,7 @@ static void writeEdgesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("}\n", out);
 }
 
-/* ---- vertexes group (README, "vertexes/cells.jsonl") ---- */
+/* ---- vertexes group (README.md, "vertexes/cells.jsonl") ---- */
 
 static void writeVertexesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
@@ -722,7 +772,7 @@ static void writeVertexesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     printIndex(out, h);
 
     H3Index vertexes[NUM_VERTEX_NUMBERS] = {0};
-    must(cellToVertexes(h, vertexes));
+    must(H3_EXPORT(cellToVertexes)(h, vertexes));
     fputs(",\"vertexes\":", out);
     printIndexSet(out, vertexes, NUM_VERTEX_NUMBERS);
 
@@ -732,7 +782,7 @@ static void writeVertexesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
             fputc(',', out);
         }
         H3Index vertex;
-        H3Error err = cellToVertex(h, n, &vertex);
+        H3Error err = H3_EXPORT(cellToVertex)(h, n, &vertex);
         if (err) {
             printError(out, err);
         } else {
@@ -742,7 +792,7 @@ static void writeVertexesRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     fputs("]}\n", out);
 }
 
-/* ---- localij group (README, "localij/pairs.jsonl") ---- */
+/* ---- localij group (README.md, "localij/pairs.jsonl") ---- */
 
 static void writeLocalIJRecord(FILE *out, H3Index origin, H3Index target) {
     fputs("{\"index\":", out);
@@ -752,7 +802,7 @@ static void writeLocalIJRecord(FILE *out, H3Index origin, H3Index target) {
 
     fputs(",\"ij\":", out);
     CoordIJ ij;
-    H3Error err = cellToLocalIj(origin, target, 0, &ij);
+    H3Error err = H3_EXPORT(cellToLocalIj)(origin, target, 0, &ij);
     if (err) {
         printError(out, err);
         fputs(",\"cell\":", out);
@@ -761,7 +811,7 @@ static void writeLocalIJRecord(FILE *out, H3Index origin, H3Index target) {
         fprintf(out, "{\"i\":%d,\"j\":%d}", ij.i, ij.j);
         fputs(",\"cell\":", out);
         H3Index cell;
-        err = localIjToCell(origin, &ij, 0, &cell);
+        err = H3_EXPORT(localIjToCell)(origin, &ij, 0, &cell);
         if (err) {
             printError(out, err);
         } else {
@@ -770,119 +820,6 @@ static void writeLocalIJRecord(FILE *out, H3Index origin, H3Index target) {
     }
     fputs("}\n", out);
 }
-
-/* ---- SHA-256 (FIPS 180-4) for the manifest ---- */
-
-static const uint32_t SHA256_K[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-};
-
-static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-
-static void sha256Block(uint32_t state[8], const uint8_t block[64]) {
-    uint32_t w[64];
-    for (int i = 0; i < 16; i++) {
-        w[i] = (uint32_t)block[4 * i] << 24 | (uint32_t)block[4 * i + 1] << 16 |
-               (uint32_t)block[4 * i + 2] << 8 | (uint32_t)block[4 * i + 3];
-    }
-    for (int i = 16; i < 64; i++) {
-        uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
-    uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
-    uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
-    for (int i = 0; i < 64; i++) {
-        uint32_t t1 = h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) +
-                      SHA256_K[i] + w[i];
-        uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
-        h = g;
-        g = f;
-        f = e;
-        e = d + t1;
-        d = c;
-        c = b;
-        b = a;
-        a = t1 + t2;
-    }
-    state[0] += a;
-    state[1] += b;
-    state[2] += c;
-    state[3] += d;
-    state[4] += e;
-    state[5] += f;
-    state[6] += g;
-    state[7] += h;
-}
-
-/* sha256Hex writes the lowercase hex digest of data into hex (65 bytes). */
-/* Sha256 is a streaming SHA-256 state: the chaining value, the bytes not yet
- * forming a block, and the total length. */
-typedef struct {
-    uint32_t state[8];
-    uint8_t buffer[64];
-    size_t buffered;
-    uint64_t total;
-} Sha256;
-
-static void sha256Init(Sha256 *ctx) {
-    static const uint32_t INITIAL[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                                        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    memcpy(ctx->state, INITIAL, sizeof INITIAL);
-    ctx->buffered = 0;
-    ctx->total = 0;
-}
-
-static void sha256Update(Sha256 *ctx, const uint8_t *data, size_t len) {
-    ctx->total += len;
-    while (len) {
-        size_t take = 64 - ctx->buffered;
-        if (take > len) {
-            take = len;
-        }
-        memcpy(ctx->buffer + ctx->buffered, data, take);
-        ctx->buffered += take;
-        data += take;
-        len -= take;
-        if (ctx->buffered == 64) {
-            sha256Block(ctx->state, ctx->buffer);
-            ctx->buffered = 0;
-        }
-    }
-}
-
-static void sha256Final(Sha256 *ctx, char hex[65]) {
-    uint64_t bitLen = ctx->total * 8;
-    uint8_t pad = 0x80;
-    sha256Update(ctx, &pad, 1);
-    uint8_t zero = 0;
-    while (ctx->buffered != 56) {
-        sha256Update(ctx, &zero, 1);
-    }
-    uint8_t length[8];
-    for (size_t i = 0; i < 8; i++) {
-        length[7 - i] = (uint8_t)(bitLen >> (8 * i));
-    }
-    sha256Update(ctx, length, 8);
-    for (int i = 0; i < 8; i++) {
-        sprintf(hex + 8 * i, "%08" PRIx32, ctx->state[i]);
-    }
-}
-
-static void sha256Hex(const uint8_t *data, size_t len, char hex[65]) {
-    Sha256 ctx;
-    sha256Init(&ctx);
-    sha256Update(&ctx, data, len);
-    sha256Final(&ctx, hex);
-}
-
 
 /* ---- files and manifest ---- */
 
@@ -902,7 +839,7 @@ static char *joinPath(const char *dir, const char *name) {
     return path;
 }
 
-/* describeFile reads a written record file back to count lines and hash it. */
+/* describeFile reads a written record file back to count its lines. */
 static void describeFile(const char *path, FileInfo *info) {
     FILE *f = fopen(path, "rb");
     if (!f) {
@@ -928,7 +865,6 @@ static void describeFile(const char *path, FileInfo *info) {
     for (long i = 0; i < size; i++) {
         info->records += data[i] == '\n';
     }
-    sha256Hex(data, (size_t)size, info->sha256);
     free(data);
 }
 
@@ -943,19 +879,19 @@ typedef void (*RecordWriter)(FILE *out, H3Index h, Splitmix64 *rng);
  * 3-disk, then with a far target drawn at its resolution unless they match. */
 static void writeLocalIJSubject(FILE *out, H3Index origin, Splitmix64 *rng) {
     H3Index near = drawDiskTarget(rng, origin, MAX_DISK_K);
-    H3Index far = drawValidCell(rng, getResolution(origin));
+    H3Index far = drawValidCell(rng, H3_EXPORT(getResolution)(origin));
     writeLocalIJRecord(out, origin, near);
     if (far != near) {
         writeLocalIJRecord(out, origin, far);
     }
 }
 
-/* ---- sets group (README, "sets/sets.jsonl") ---- */
+/* ---- sets group (README.md, "sets/sets.jsonl") ---- */
 
 static void sampleSets(IndexList *list, Splitmix64 *rng) {
     for (int res = 0; res <= MAX_RES; res++) {
         H3Index pentagons[NUM_PENTAGONS];
-        must(getPentagons(res, pentagons));
+        must(H3_EXPORT(getPentagons)(res, pentagons));
         for (int i = 0; i < NUM_PENTAGONS; i++) {
             push(list, pentagons[i]);
         }
@@ -968,15 +904,16 @@ static void sampleSets(IndexList *list, Splitmix64 *rng) {
     sortAndDedup(list);
 }
 
-/* pushChildren appends cellToChildren(h, childRes) without its padding. */
+/* pushChildren appends H3_EXPORT(cellToChildren)(h, childRes) without its
+ * padding. */
 static void pushChildren(IndexList *list, H3Index h, int childRes) {
     int64_t count;
-    must(cellToChildrenSize(h, childRes, &count));
+    must(H3_EXPORT(cellToChildrenSize)(h, childRes, &count));
     H3Index *children = calloc((size_t)count, sizeof *children);
     if (!children) {
         fail("out of memory");
     }
-    must(cellToChildren(h, childRes, children));
+    must(H3_EXPORT(cellToChildren)(h, childRes, children));
     for (int64_t i = 0; i < count; i++) {
         if (children[i]) {
             push(list, children[i]);
@@ -985,11 +922,12 @@ static void pushChildren(IndexList *list, H3Index h, int childRes) {
     free(children);
 }
 
-/* pushDisk appends gridDisk(h, k) without its padding, keeping slot order. */
+/* pushDisk appends H3_EXPORT(gridDisk)(h, k) without its padding, keeping slot
+ * order. */
 static void pushDisk(IndexList *list, H3Index h, int k) {
     /* Sized for MAX_DISK_K + 1, the widest disk any sampler pushes. */
     H3Index disk[1 + 3 * (MAX_DISK_K + 1) * (MAX_DISK_K + 2)] = {0};
-    must(gridDisk(h, k, disk));
+    must(H3_EXPORT(gridDisk)(h, k, disk));
     for (int i = 0; i < diskSize(k); i++) {
         if (disk[i]) {
             push(list, disk[i]);
@@ -998,7 +936,8 @@ static void pushDisk(IndexList *list, H3Index h, int k) {
 }
 
 /* writeSetsRecordNamed writes one line for the input set under the given id. */
-static void writeSetsRecordNamed(FILE *out, const char *id, const IndexList *input, int uncompactRes) {
+static void writeSetsRecordNamed(FILE *out, const char *id,
+                                 const IndexList *input, int uncompactRes) {
     fprintf(out, "{\"id\":\"%s\",\"input\":", id);
     printIndexSequence(out, input->items, (int64_t)input->len);
 
@@ -1007,7 +946,8 @@ static void writeSetsRecordNamed(FILE *out, const char *id, const IndexList *inp
     if (!compacted) {
         fail("out of memory");
     }
-    H3Error err = compactCells(input->items, compacted, (int64_t)input->len);
+    H3Error err =
+        H3_EXPORT(compactCells)(input->items, compacted, (int64_t)input->len);
     if (err) {
         printError(out, err);
     } else {
@@ -1017,13 +957,15 @@ static void writeSetsRecordNamed(FILE *out, const char *id, const IndexList *inp
 
     fprintf(out, ",\"uncompactRes\":%d,\"uncompact\":", uncompactRes);
     int64_t count;
-    err = uncompactCellsSize(input->items, (int64_t)input->len, uncompactRes, &count);
+    err = H3_EXPORT(uncompactCellsSize)(input->items, (int64_t)input->len,
+                                        uncompactRes, &count);
     if (!err) {
         H3Index *cells = calloc(count ? (size_t)count : 1, sizeof *cells);
         if (!cells) {
             fail("out of memory");
         }
-        err = uncompactCells(input->items, (int64_t)input->len, cells, count, uncompactRes);
+        err = H3_EXPORT(uncompactCells)(input->items, (int64_t)input->len,
+                                        cells, count, uncompactRes);
         if (!err) {
             /* When uncompactRes is the input's own resolution the output is
              * the input as a set; write true instead of repeating it. */
@@ -1054,10 +996,10 @@ static void writeSetsRecordNamed(FILE *out, const char *id, const IndexList *inp
 }
 
 /* writeSetsRecord writes one line for the input set under the id kind:cell. */
-static void writeSetsRecord(FILE *out, const char *kind, H3Index h, const IndexList *input,
-                            int uncompactRes) {
+static void writeSetsRecord(FILE *out, const char *kind, H3Index h,
+                            const IndexList *input, int uncompactRes) {
     char cell[MAX_INDEX_LEN];
-    must(h3ToString(h, cell, sizeof cell));
+    must(H3_EXPORT(h3ToString)(h, cell, sizeof cell));
     char id[64];
     snprintf(id, sizeof id, "%s:%s", kind, cell);
     writeSetsRecordNamed(out, id, input, uncompactRes);
@@ -1065,7 +1007,7 @@ static void writeSetsRecord(FILE *out, const char *kind, H3Index h, const IndexL
 
 /* writeSetsSubject writes the six kinds of set built from one cell. */
 static void writeSetsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
-    int res = getResolution(h);
+    int res = H3_EXPORT(getResolution)(h);
     int childRes = res + 2 > MAX_RES ? MAX_RES : res + 2;
     IndexList input = {0};
 
@@ -1078,7 +1020,7 @@ static void writeSetsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
 
     input.len = 0;
     H3Index disk[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
-    must(gridDisk(h, MAX_DISK_K, disk));
+    must(H3_EXPORT(gridDisk)(h, MAX_DISK_K, disk));
     int holes = 1 + (int)drawN(rng, MAX_HOLES);
     for (int i = 0; i < holes; i++) {
         disk[drawN(rng, diskSize(MAX_DISK_K))] = 0;
@@ -1093,11 +1035,13 @@ static void writeSetsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     input.len = 0;
     H3Index siblingParent = h;
     if (res == MAX_RES) {
-        must(cellToParent(h, res - 1, &siblingParent));
+        must(H3_EXPORT(cellToParent)(h, res - 1, &siblingParent));
     }
-    pushChildren(&input, siblingParent, getResolution(siblingParent) + 1);
+    pushChildren(&input, siblingParent,
+                 H3_EXPORT(getResolution)(siblingParent) + 1);
     push(&input, input.items[0]);
-    writeSetsRecord(out, "duplicate", h, &input, getResolution(siblingParent) + 1);
+    writeSetsRecord(out, "duplicate", h, &input,
+                    H3_EXPORT(getResolution)(siblingParent) + 1);
 
     input.len = 0;
     pushDisk(&input, h, 1);
@@ -1111,12 +1055,12 @@ static void writeSetsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     free(input.items);
 }
 
-/* ---- regions group (README, "regions/polygons.jsonl") ---- */
+/* ---- regions group (README.md, "regions/polygons.jsonl") ---- */
 
 static void sampleRegions(IndexList *list, Splitmix64 *rng) {
     for (int res = 0; res <= REGIONS_MAX_RES; res += REGIONS_PENTAGON_STEP) {
         H3Index pentagons[NUM_PENTAGONS];
-        must(getPentagons(res, pentagons));
+        must(H3_EXPORT(getPentagons)(res, pentagons));
         for (int i = 0; i < NUM_PENTAGONS; i++) {
             push(list, pentagons[i]);
         }
@@ -1131,7 +1075,8 @@ static void sampleRegions(IndexList *list, Splitmix64 *rng) {
 
 /* printLatLng prints a point as a [lat, lng] pair in degrees. */
 static void printLatLng(FILE *out, LatLng point) {
-    fprintf(out, "[%.17g,%.17g]", radsToDegs(point.lat), radsToDegs(point.lng));
+    fprintf(out, "[%.17g,%.17g]", H3_EXPORT(radsToDegs)(point.lat),
+            H3_EXPORT(radsToDegs)(point.lng));
 }
 
 /* printLoop prints a sequence of points. */
@@ -1159,10 +1104,13 @@ static void printLinkedLoop(FILE *out, const LinkedGeoLoop *loop) {
 }
 
 /* printFill prints the cells a polyfill function returns, or its error. */
-static void printFill(FILE *out, const GeoPolygon *polygon, int res, uint32_t flags, bool experimental) {
+static void printFill(FILE *out, const GeoPolygon *polygon, int res,
+                      uint32_t flags, bool experimental) {
     int64_t size;
-    H3Error err = experimental ? maxPolygonToCellsSizeExperimental(polygon, res, flags, &size)
-                               : maxPolygonToCellsSize(polygon, res, flags, &size);
+    H3Error err = experimental ? H3_EXPORT(maxPolygonToCellsSizeExperimental)(
+                                     polygon, res, flags, &size)
+                               : H3_EXPORT(maxPolygonToCellsSize)(polygon, res,
+                                                                  flags, &size);
     if (err) {
         printError(out, err);
         return;
@@ -1171,8 +1119,9 @@ static void printFill(FILE *out, const GeoPolygon *polygon, int res, uint32_t fl
     if (!cells) {
         fail("out of memory");
     }
-    err = experimental ? polygonToCellsExperimental(polygon, res, flags, size, cells)
-                       : polygonToCells(polygon, res, flags, cells);
+    err = experimental ? H3_EXPORT(polygonToCellsExperimental)(
+                             polygon, res, flags, size, cells)
+                       : H3_EXPORT(polygonToCells)(polygon, res, flags, cells);
     if (err) {
         printError(out, err);
     } else {
@@ -1185,7 +1134,7 @@ static void printFill(FILE *out, const GeoPolygon *polygon, int res, uint32_t fl
  * the polygon, or the error of whichever step failed. */
 static void printMultiPolygon(FILE *out, const GeoPolygon *polygon, int res) {
     int64_t size;
-    H3Error err = maxPolygonToCellsSize(polygon, res, 0, &size);
+    H3Error err = H3_EXPORT(maxPolygonToCellsSize)(polygon, res, 0, &size);
     if (err) {
         printError(out, err);
         return;
@@ -1194,7 +1143,7 @@ static void printMultiPolygon(FILE *out, const GeoPolygon *polygon, int res) {
     if (!cells) {
         fail("out of memory");
     }
-    err = polygonToCells(polygon, res, 0, cells);
+    err = H3_EXPORT(polygonToCells)(polygon, res, 0, cells);
     if (err) {
         free(cells);
         printError(out, err);
@@ -1216,7 +1165,7 @@ static void printMultiPolygon(FILE *out, const GeoPolygon *polygon, int res) {
     }
 
     LinkedGeoPolygon multi = {0};
-    err = cellsToLinkedMultiPolygon(cells, (int)count, &multi);
+    err = H3_EXPORT(cellsToLinkedMultiPolygon)(cells, (int)count, &multi);
     free(cells);
     if (err) {
         printError(out, err);
@@ -1234,7 +1183,8 @@ static void printMultiPolygon(FILE *out, const GeoPolygon *polygon, int res) {
         fputs("{\"outer\":", out);
         printLinkedLoop(out, poly->first);
         fputs(",\"holes\":[", out);
-        for (const LinkedGeoLoop *loop = poly->first->next; loop; loop = loop->next) {
+        for (const LinkedGeoLoop *loop = poly->first->next; loop;
+             loop = loop->next) {
             if (loop != poly->first->next) {
                 fputc(',', out);
             }
@@ -1243,12 +1193,13 @@ static void printMultiPolygon(FILE *out, const GeoPolygon *polygon, int res) {
         fputs("]}", out);
     }
     fputc(']', out);
-    destroyLinkedMultiPolygon(&multi);
+    H3_EXPORT(destroyLinkedMultiPolygon)(&multi);
 }
 
 /* writeRegionsRecordNamed writes one line for the polygon filled at res under
  * the given id. */
-static void writeRegionsRecordNamed(FILE *out, const char *id, const GeoPolygon *polygon, int res) {
+static void writeRegionsRecordNamed(FILE *out, const char *id,
+                                    const GeoPolygon *polygon, int res) {
     fprintf(out, "{\"id\":\"%s\",\"polygon\":{\"outer\":", id);
     printLoop(out, polygon->geoloop.verts, polygon->geoloop.numVerts);
     fputs(",\"holes\":[", out);
@@ -1262,7 +1213,8 @@ static void writeRegionsRecordNamed(FILE *out, const char *id, const GeoPolygon 
 
     fputs(",\"cells\":", out);
     printFill(out, polygon, res, 0, false);
-    static const char *const MODE_KEYS[] = {"center", "full", "overlapping", "overlappingBbox"};
+    static const char *const MODE_KEYS[] = {"center", "full", "overlapping",
+                                            "overlappingBbox"};
     for (uint32_t mode = 0; mode < 4; mode++) {
         fprintf(out, ",\"%s\":", MODE_KEYS[mode]);
         printFill(out, polygon, res, mode, true);
@@ -1274,11 +1226,13 @@ static void writeRegionsRecordNamed(FILE *out, const char *id, const GeoPolygon 
 
 /* writeRegionsRecord writes one line for the polygon filled at res under the
  * id cell:res, with :hole appended when the polygon has a hole. */
-static void writeRegionsRecord(FILE *out, H3Index h, const GeoPolygon *polygon, int res) {
+static void writeRegionsRecord(FILE *out, H3Index h, const GeoPolygon *polygon,
+                               int res) {
     char cell[MAX_INDEX_LEN];
-    must(h3ToString(h, cell, sizeof cell));
+    must(H3_EXPORT(h3ToString)(h, cell, sizeof cell));
     char id[64];
-    snprintf(id, sizeof id, "%s:%d%s", cell, res, polygon->numHoles ? ":hole" : "");
+    snprintf(id, sizeof id, "%s:%d%s", cell, res,
+             polygon->numHoles ? ":hole" : "");
     writeRegionsRecordNamed(out, id, polygon, res);
 }
 
@@ -1299,16 +1253,21 @@ static double wrapDegrees(double lng) {
  * the reference. */
 static void scaledBoundary(H3Index h, double factor, CellBoundary *loop) {
     LatLng center;
-    must(cellToLatLng(h, &center));
-    double centerLat = radsToDegs(center.lat);
-    double centerLng = radsToDegs(center.lng);
+    must(H3_EXPORT(cellToLatLng)(h, &center));
+    double centerLat = H3_EXPORT(radsToDegs)(center.lat);
+    double centerLng = H3_EXPORT(radsToDegs)(center.lng);
 
-    must(cellToBoundary(h, loop));
+    must(H3_EXPORT(cellToBoundary)(h, loop));
     for (int i = 0; i < loop->numVerts; i++) {
-        double lat = centerLat + factor * (radsToDegs(loop->verts[i].lat) - centerLat);
-        double lng = wrapDegrees(centerLng + factor * wrapDegrees(radsToDegs(loop->verts[i].lng) - centerLng));
-        loop->verts[i].lat = degsToRads(lat);
-        loop->verts[i].lng = degsToRads(lng);
+        double lat =
+            centerLat +
+            factor * (H3_EXPORT(radsToDegs)(loop->verts[i].lat) - centerLat);
+        double lng = wrapDegrees(
+            centerLng +
+            factor * wrapDegrees(H3_EXPORT(radsToDegs)(loop->verts[i].lng) -
+                                 centerLng));
+        loop->verts[i].lat = H3_EXPORT(degsToRads)(lat);
+        loop->verts[i].lng = H3_EXPORT(degsToRads)(lng);
     }
 }
 
@@ -1317,7 +1276,7 @@ static void scaledBoundary(H3Index h, double factor, CellBoundary *loop) {
  * center child cut out, then expanded at an invalid resolution. */
 static void writeRegionsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
-    int res = getResolution(h);
+    int res = H3_EXPORT(getResolution)(h);
 
     CellBoundary outer;
     scaledBoundary(h, REGIONS_SHRINK, &outer);
@@ -1328,7 +1287,7 @@ static void writeRegionsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     writeRegionsRecord(out, h, &polygon, res + 2);
 
     H3Index center;
-    must(cellToCenterChild(h, res + 1, &center));
+    must(H3_EXPORT(cellToCenterChild)(h, res + 1, &center));
     CellBoundary inner;
     scaledBoundary(center, REGIONS_EXPAND, &inner);
     GeoLoop hole = {inner.numVerts, inner.verts};
@@ -1341,9 +1300,7 @@ static void writeRegionsSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     writeRegionsRecord(out, h, &polygon, MAX_RES + 1);
 }
 
-/* ---- digests group (README, "digests/") ---- */
-
-static FILE *createFile(const char *path);
+/* ---- digests group (README.md, "digests/") ---- */
 
 /* Line is one text line of a digest stream, built field by field. */
 typedef struct {
@@ -1373,14 +1330,14 @@ static void lineAppend(Line *line, const char *text) {
 /* lineStart begins a line with the subject cell. */
 static void lineStart(Line *line, H3Index h) {
     char buf[MAX_INDEX_LEN];
-    must(h3ToString(h, buf, sizeof buf));
+    must(H3_EXPORT(h3ToString)(h, buf, sizeof buf));
     line->len = 0;
     lineAppend(line, buf);
 }
 
 static void lineIndex(Line *line, H3Index h) {
     char buf[MAX_INDEX_LEN];
-    must(h3ToString(h, buf, sizeof buf));
+    must(H3_EXPORT(h3ToString)(h, buf, sizeof buf));
     lineAppend(line, " ");
     lineAppend(line, buf);
 }
@@ -1396,9 +1353,9 @@ static void lineError(Line *line, H3Error err) {
     lineAppend(line, H3_ERROR_NAMES[err]);
 }
 
-/* lineIndexSet appends the distinct non-zero entries in ascending order,
- * sorting and compacting the array in place, and returns how many. */
-static int64_t lineIndexSet(Line *line, H3Index *indexes, int64_t count) {
+/* indexSet sorts and compacts the array in place to its distinct non-zero
+ * entries in ascending order, and returns how many. */
+static int64_t indexSet(H3Index *indexes, int64_t count) {
     int64_t kept = 0;
     for (int64_t i = 0; i < count; i++) {
         if (indexes[i]) {
@@ -1412,6 +1369,13 @@ static int64_t lineIndexSet(Line *line, H3Index *indexes, int64_t count) {
             indexes[unique++] = indexes[i];
         }
     }
+    return unique;
+}
+
+/* lineIndexSet appends the array as indexSet leaves it and returns how many
+ * entries that is. */
+static int64_t lineIndexSet(Line *line, H3Index *indexes, int64_t count) {
+    int64_t unique = indexSet(indexes, count);
     for (int64_t i = 0; i < unique; i++) {
         lineIndex(line, indexes[i]);
     }
@@ -1437,390 +1401,369 @@ enum {
 };
 
 static const char *const STREAM_KEYS[NUM_STREAMS] = {
-    "cells",      "children", "compact", "disks",    "distances", "edges",     "inspection",
-    "localIj",    "parents",  "polygons", "rings",   "roundTrip", "vertexes",
+    "cells", "children",   "compact",  "disks",   "distances",
+    "edges", "inspection", "localIj",  "parents", "polygons",
+    "rings", "roundTrip",  "vertexes",
 };
-
-/* The pattern counts at which digests/patterns.jsonl records a digest. */
-static const int64_t PATTERN_COUNTS[PATTERN_TIERS] = {100000, 1000000, 10000000};
 
 /* hasPolygons reports whether the polygons stream exists at a resolution. */
 static bool hasPolygons(int res) { return res <= POLYGONS_MAX_RES; }
 
 /* lineFill appends polygonToCellsExperimental of the polygon as a set. */
-static void lineFill(Line *line, const GeoPolygon *polygon, int res, uint32_t flags) {
+static void lineFill(Line *line, const GeoPolygon *polygon, int res,
+                     uint32_t flags) {
     int64_t size;
-    must(maxPolygonToCellsSizeExperimental(polygon, res, flags, &size));
+    must(H3_EXPORT(maxPolygonToCellsSizeExperimental)(polygon, res, flags,
+                                                      &size));
     H3Index *cells = calloc(size ? (size_t)size : 1, sizeof *cells);
     if (!cells) {
         fail("out of memory");
     }
-    must(polygonToCellsExperimental(polygon, res, flags, size, cells));
+    must(H3_EXPORT(polygonToCellsExperimental)(polygon, res, flags, size,
+                                               cells));
     lineIndexSet(line, cells, size);
     free(cells);
 }
 
-/* absorb terminates the line and feeds it to one stream's digest. */
-static void absorb(Sha256 *streams, int stream, Line *line) {
-    lineAppend(line, "\n");
-    sha256Update(&streams[stream], (const uint8_t *)line->buf, line->len);
-}
-
-/* digestCell appends one cell's line to every stream. */
-static void digestCell(Sha256 *streams, Line *line, H3Index h, int res) {
-    lineStart(line, h);
-    absorb(streams, S_CELLS, line);
-
+/* digestCell writes one cell's line of one stream to stdout. */
+static void digestCell(Line *line, H3Index h, int res, int stream) {
     H3Index parent0;
-    must(cellToParent(h, 0, &parent0));
+    must(H3_EXPORT(cellToParent)(h, 0, &parent0));
 
     lineStart(line, h);
-    for (int parentRes = res - 1; parentRes >= 0; parentRes--) {
-        H3Index parent;
-        must(cellToParent(h, parentRes, &parent));
-        lineIndex(line, parent);
-    }
-    absorb(streams, S_PARENTS, line);
-
-    lineStart(line, h);
-    {
-        H3Index center;
-        must(cellToCenterChild(h, res + 1, &center));
-        lineIndex(line, center);
-        int64_t size;
-        must(cellToChildrenSize(h, res + 1, &size));
-        lineInt(line, size);
-        int64_t pos;
-        must(cellToChildPos(h, 0, &pos));
-        lineInt(line, pos);
-        H3Index back;
-        must(childPosToCell(pos, parent0, res, &back));
-        lineIndex(line, back);
-    }
-    absorb(streams, S_CHILDREN, line);
-
-    lineStart(line, h);
-    {
-        lineInt(line, getBaseCellNumber(h));
-        lineInt(line, isPentagon(h));
-        lineInt(line, isResClassIII(h));
-        int faceCount;
-        must(maxFaceCount(h, &faceCount));
-        int faces[NUM_ICOSA_FACES];
-        for (int i = 0; i < NUM_ICOSA_FACES; i++) {
-            faces[i] = -1;
-        }
-        must(getIcosahedronFaces(h, faces));
-        qsort(faces, (size_t)faceCount, sizeof faces[0], compareInts);
-        for (int i = 0; i < faceCount; i++) {
-            if (faces[i] >= 0) {
-                lineInt(line, faces[i]);
+    switch (stream) {
+        case S_CELLS:
+            break;
+        case S_PARENTS:
+            for (int parentRes = res - 1; parentRes >= 0; parentRes--) {
+                H3Index parent;
+                must(H3_EXPORT(cellToParent)(h, parentRes, &parent));
+                lineIndex(line, parent);
             }
-        }
-    }
-    absorb(streams, S_INSPECTION, line);
-
-    H3Index disk3[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
-    int64_t disk3Count = 0;
-    lineStart(line, h);
-    for (int k = 1; k <= MAX_DISK_K; k++) {
-        H3Index disk[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
-        must(gridDisk(h, k, disk));
-        if (k > 1) {
-            lineAppend(line, " |");
-        }
-        int64_t kept = lineIndexSet(line, disk, diskSize(k));
-        if (k == MAX_DISK_K) {
-            memcpy(disk3, disk, sizeof disk3);
-            disk3Count = kept;
-        }
-    }
-    absorb(streams, S_DISKS, line);
-
-    lineStart(line, h);
-    for (int k = 1; k <= MAX_DISK_K; k++) {
-        H3Index ring[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
-        must(gridRing(h, k, ring));
-        if (k > 1) {
-            lineAppend(line, " |");
-        }
-        lineIndexSet(line, ring, diskSize(k));
-    }
-    absorb(streams, S_RINGS, line);
-
-    lineStart(line, h);
-    for (int64_t i = 0; i < disk3Count; i++) {
-        int64_t distance;
-        H3Error err = gridDistance(h, disk3[i], &distance);
-        if (err) {
-            lineError(line, err);
-        } else {
-            lineInt(line, distance);
-        }
-    }
-    absorb(streams, S_DISTANCES, line);
-
-    lineStart(line, h);
-    {
-        H3Index edges[NUM_HEX_EDGES] = {0};
-        must(originToDirectedEdges(h, edges));
-        int64_t edgeCount = lineIndexSet(line, edges, NUM_HEX_EDGES);
-        line->len = 0; /* rebuild: edges interleaved with destinations */
-        lineStart(line, h);
-        for (int64_t i = 0; i < edgeCount; i++) {
-            H3Index destination;
-            must(getDirectedEdgeDestination(edges[i], &destination));
-            lineIndex(line, edges[i]);
-            lineIndex(line, destination);
-        }
-        lineAppend(line, " |");
-        H3Index disk1[7] = {0};
-        must(gridDisk(h, 1, disk1));
-        Line scratch = {0};
-        int64_t diskCount = lineIndexSet(&scratch, disk1, 7);
-        free(scratch.buf);
-        for (int64_t i = 0; i < diskCount; i++) {
-            int neighbor;
-            H3Error err = areNeighborCells(h, disk1[i], &neighbor);
+            break;
+        case S_CHILDREN: {
+            /* A cell at the finest resolution has no children: both calls
+             * fail and the line carries their errors. */
+            H3Index center;
+            H3Error err = H3_EXPORT(cellToCenterChild)(h, res + 1, &center);
             if (err) {
                 lineError(line, err);
             } else {
-                lineInt(line, neighbor);
+                lineIndex(line, center);
             }
-        }
-    }
-    absorb(streams, S_EDGES, line);
-
-    lineStart(line, h);
-    {
-        H3Index vertexes[NUM_VERTEX_NUMBERS] = {0};
-        must(cellToVertexes(h, vertexes));
-        lineIndexSet(line, vertexes, NUM_VERTEX_NUMBERS);
-    }
-    absorb(streams, S_VERTEXES, line);
-
-    lineStart(line, h);
-    {
-        H3Index origin = parent0;
-        if (res > 0) {
-            must(cellToCenterChild(parent0, res, &origin));
-        }
-        CoordIJ ij;
-        H3Error err = cellToLocalIj(origin, h, 0, &ij);
-        if (err) {
-            lineError(line, err);
-        } else {
-            lineInt(line, ij.i);
-            lineInt(line, ij.j);
-        }
-    }
-    absorb(streams, S_LOCAL_IJ, line);
-
-    lineStart(line, h);
-    {
-        int64_t size;
-        must(cellToChildrenSize(h, res + 1, &size));
-        H3Index *children = calloc((size_t)size, sizeof *children);
-        H3Index *compacted = calloc((size_t)size, sizeof *compacted);
-        if (!children || !compacted) {
-            fail("out of memory");
-        }
-        must(cellToChildren(h, res + 1, children));
-        qsort(children, (size_t)size, sizeof *children, compareIndexes);
-        must(compactCells(children, compacted, size - 1));
-        lineIndexSet(line, compacted, size - 1);
-        free(children);
-        free(compacted);
-    }
-    absorb(streams, S_COMPACT, line);
-
-    lineStart(line, h);
-    {
-        LatLng center;
-        must(cellToLatLng(h, &center));
-        H3Index back;
-        must(latLngToCell(&center, res, &back));
-        lineIndex(line, back);
-    }
-    absorb(streams, S_ROUND_TRIP, line);
-
-    if (hasPolygons(res)) {
-        lineStart(line, h);
-        const double factors[] = {REGIONS_SHRINK, REGIONS_EXPAND};
-        for (int f = 0; f < 2; f++) {
-            CellBoundary loop;
-            scaledBoundary(h, factors[f], &loop);
-            GeoPolygon polygon = {{loop.numVerts, loop.verts}, 0, NULL};
-            for (uint32_t flags = 0; flags < NUM_CONTAINMENT_MODES; flags++) {
-                if (f || flags) {
+            int64_t size;
+            err = H3_EXPORT(cellToChildrenSize)(h, res + 1, &size);
+            if (err) {
+                lineError(line, err);
+            } else {
+                lineInt(line, size);
+            }
+            int64_t pos;
+            must(H3_EXPORT(cellToChildPos)(h, 0, &pos));
+            lineInt(line, pos);
+            H3Index back;
+            must(H3_EXPORT(childPosToCell)(pos, parent0, res, &back));
+            lineIndex(line, back);
+        } break;
+        case S_INSPECTION: {
+            lineInt(line, H3_EXPORT(getBaseCellNumber)(h));
+            lineInt(line, H3_EXPORT(isPentagon)(h));
+            lineInt(line, H3_EXPORT(isResClassIII)(h));
+            int faceCount;
+            must(H3_EXPORT(maxFaceCount)(h, &faceCount));
+            int faces[NUM_ICOSA_FACES];
+            for (int i = 0; i < NUM_ICOSA_FACES; i++) {
+                faces[i] = -1;
+            }
+            must(H3_EXPORT(getIcosahedronFaces)(h, faces));
+            qsort(faces, (size_t)faceCount, sizeof faces[0], compareInts);
+            for (int i = 0; i < faceCount; i++) {
+                if (faces[i] >= 0) {
+                    lineInt(line, faces[i]);
+                }
+            }
+        } break;
+        case S_DISKS:
+            for (int k = 1; k <= MAX_DISK_K; k++) {
+                H3Index disk[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
+                must(H3_EXPORT(gridDisk)(h, k, disk));
+                if (k > 1) {
                     lineAppend(line, " |");
                 }
-                lineFill(line, &polygon, res + POLYGONS_FILL_STEP, flags);
+                lineIndexSet(line, disk, diskSize(k));
             }
-        }
-        absorb(streams, S_POLYGONS, line);
+            break;
+        case S_RINGS:
+            for (int k = 1; k <= MAX_DISK_K; k++) {
+                H3Index ring[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
+                must(H3_EXPORT(gridRing)(h, k, ring));
+                if (k > 1) {
+                    lineAppend(line, " |");
+                }
+                lineIndexSet(line, ring, diskSize(k));
+            }
+            break;
+        case S_DISTANCES: {
+            H3Index disk3[1 + 3 * MAX_DISK_K * (MAX_DISK_K + 1)] = {0};
+            must(H3_EXPORT(gridDisk)(h, MAX_DISK_K, disk3));
+            int64_t disk3Count = indexSet(disk3, diskSize(MAX_DISK_K));
+            for (int64_t i = 0; i < disk3Count; i++) {
+                int64_t distance;
+                H3Error err = H3_EXPORT(gridDistance)(h, disk3[i], &distance);
+                if (err) {
+                    lineError(line, err);
+                } else {
+                    lineInt(line, distance);
+                }
+            }
+        } break;
+        case S_EDGES: {
+            H3Index edges[NUM_HEX_EDGES] = {0};
+            must(H3_EXPORT(originToDirectedEdges)(h, edges));
+            int64_t edgeCount = indexSet(edges, NUM_HEX_EDGES);
+            for (int64_t i = 0; i < edgeCount; i++) {
+                H3Index destination;
+                must(H3_EXPORT(getDirectedEdgeDestination)(edges[i],
+                                                           &destination));
+                lineIndex(line, edges[i]);
+                lineIndex(line, destination);
+            }
+            lineAppend(line, " |");
+            H3Index disk1[7] = {0};
+            must(H3_EXPORT(gridDisk)(h, 1, disk1));
+            Line scratch = {0};
+            int64_t diskCount = lineIndexSet(&scratch, disk1, 7);
+            free(scratch.buf);
+            for (int64_t i = 0; i < diskCount; i++) {
+                int neighbor;
+                H3Error err =
+                    H3_EXPORT(areNeighborCells)(h, disk1[i], &neighbor);
+                if (err) {
+                    lineError(line, err);
+                } else {
+                    lineInt(line, neighbor);
+                }
+            }
+        } break;
+        case S_VERTEXES: {
+            H3Index vertexes[NUM_VERTEX_NUMBERS] = {0};
+            must(H3_EXPORT(cellToVertexes)(h, vertexes));
+            lineIndexSet(line, vertexes, NUM_VERTEX_NUMBERS);
+        } break;
+        case S_LOCAL_IJ: {
+            H3Index origin = parent0;
+            if (res > 0) {
+                must(H3_EXPORT(cellToCenterChild)(parent0, res, &origin));
+            }
+            CoordIJ ij;
+            H3Error err = H3_EXPORT(cellToLocalIj)(origin, h, 0, &ij);
+            if (err) {
+                lineError(line, err);
+            } else {
+                lineInt(line, ij.i);
+                lineInt(line, ij.j);
+            }
+        } break;
+        case S_COMPACT: {
+            int64_t size;
+            H3Error err = H3_EXPORT(cellToChildrenSize)(h, res + 1, &size);
+            if (err) {
+                lineError(line, err);
+                break;
+            }
+            H3Index *children = calloc((size_t)size, sizeof *children);
+            H3Index *compacted = calloc((size_t)size, sizeof *compacted);
+            if (!children || !compacted) {
+                fail("out of memory");
+            }
+            must(H3_EXPORT(cellToChildren)(h, res + 1, children));
+            qsort(children, (size_t)size, sizeof *children, compareIndexes);
+            must(H3_EXPORT(compactCells)(children, compacted, size - 1));
+            lineIndexSet(line, compacted, size - 1);
+            free(children);
+            free(compacted);
+        } break;
+        case S_ROUND_TRIP: {
+            LatLng center;
+            must(H3_EXPORT(cellToLatLng)(h, &center));
+            H3Index back;
+            must(H3_EXPORT(latLngToCell)(&center, res, &back));
+            lineIndex(line, back);
+        } break;
+        case S_POLYGONS: {
+            const double factors[] = {REGIONS_SHRINK, REGIONS_EXPAND};
+            for (int f = 0; f < 2; f++) {
+                CellBoundary loop;
+                scaledBoundary(h, factors[f], &loop);
+                GeoPolygon polygon = {{loop.numVerts, loop.verts}, 0, NULL};
+                for (uint32_t flags = 0; flags < NUM_CONTAINMENT_MODES;
+                     flags++) {
+                    if (f || flags) {
+                        lineAppend(line, " |");
+                    }
+                    lineFill(line, &polygon, res + POLYGONS_FILL_STEP, flags);
+                }
+            }
+
+        } break;
+        default:
+            fail("unknown stream");
+    }
+    lineAppend(line, "\n");
+    if (fwrite(line->buf, 1, line->len, stdout) != line->len) {
+        fail("write");
     }
 }
 
-/* finalizeStreams writes each stream's hex digest. */
-static void finalizeStreams(Sha256 *streams, char hex[NUM_STREAMS][65]) {
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        sha256Final(&streams[i], hex[i]);
-    }
-}
-
-/* printDigests prints the "digests" object from hex digests and closes the
- * row. */
-static void printDigests(FILE *out, char hex[NUM_STREAMS][65], int res) {
-    fputs(",\"digests\":{", out);
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        if (i == S_POLYGONS && !hasPolygons(res)) {
-            continue;
-        }
-        fprintf(out, "%s\"%s\":\"%s\"", i ? "," : "", STREAM_KEYS[i], hex[i]);
-    }
-    fputs("}}\n", out);
-}
-
-/* digestBaseCell runs every stream over the cells of res descending from
- * baseCell, in ascending order, and returns their count. */
-static int64_t digestBaseCell(int res, int baseCell, Line *line, char hex[NUM_STREAMS][65]) {
-    H3Index base = buildIndex(CELL_MODE, 0, baseCell, NULL);
-    int64_t count;
-    must(cellToChildrenSize(base, res, &count));
-    H3Index *cells = calloc((size_t)count, sizeof *cells);
-    if (!cells) {
-        fail("out of memory");
-    }
-    must(cellToChildren(base, res, cells));
-    qsort(cells, (size_t)count, sizeof *cells, compareIndexes);
-
-    Sha256 streams[NUM_STREAMS];
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        sha256Init(&streams[i]);
-    }
-    for (int64_t i = 0; i < count; i++) {
-        digestCell(streams, line, cells[i], res);
-    }
-    free(cells);
-    finalizeStreams(streams, hex);
-    return count;
-}
-
-/* printBaseCellRow prints one digests/baseCells.jsonl line. */
-static void printBaseCellRow(FILE *out, int res, int baseCell, int64_t count, char hex[NUM_STREAMS][65]) {
-    fprintf(out, "{\"res\":%d,\"baseCell\":%d,\"count\":%" PRId64, res, baseCell, count);
-    printDigests(out, hex, res);
-}
-
-/* ResolutionDigest accumulates one digests/resolutions.jsonl line: per
- * stream, the SHA-256 over the 122 per-base-cell hex digests of that stream
- * in base-cell order (README.md, "digests"). */
-typedef struct {
-    Sha256 streams[NUM_STREAMS];
-    int64_t count;
-    int next;
-} ResolutionDigest;
-
-static void resolutionInit(ResolutionDigest *digest) {
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        sha256Init(&digest->streams[i]);
-    }
-    digest->count = 0;
-    digest->next = 0;
-}
-
-/* resolutionAdd absorbs one base cell's digests, which must arrive in
- * base-cell order. */
-static void resolutionAdd(ResolutionDigest *digest, int res, int baseCell, int64_t count,
-                          char hex[NUM_STREAMS][65]) {
-    if (baseCell != digest->next) {
-        fail("base-cell rows out of order");
-    }
-    digest->next++;
-    digest->count += count;
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        if (i == S_POLYGONS && !hasPolygons(res)) {
-            continue;
-        }
-        sha256Update(&digest->streams[i], (const uint8_t *)hex[i], 64);
-    }
-}
-
-/* printResolutionRow prints the accumulated line once every base cell has
- * been added. */
-static void printResolutionRow(FILE *out, int res, ResolutionDigest *digest) {
-    if (digest->next != NUM_BASE_CELLS) {
-        fail("resolution row needs all 122 base cells");
-    }
-    char hex[NUM_STREAMS][65];
-    finalizeStreams(digest->streams, hex);
-    fprintf(out, "{\"res\":%d,\"count\":%" PRId64, res, digest->count);
-    printDigests(out, hex, res);
-}
-
-/* writeDigestSlice prints the base-cell rows of one resolution for base
- * cells first..last to stdout, so that a resolution can be produced by
- * several processes and the rows concatenated in base-cell order. */
-static void writeDigestSlice(int res, int first, int last) {
+/* writeDigestText writes one stream to stdout: a line per cell of res
+ * descending from base cells first..last, base cells and then cells in
+ * ascending order. */
+static void writeDigestText(int stream, int res, int first, int last) {
     Line line = {0};
     for (int baseCell = first; baseCell <= last; baseCell++) {
-        char hex[NUM_STREAMS][65];
-        int64_t count = digestBaseCell(res, baseCell, &line, hex);
-        printBaseCellRow(stdout, res, baseCell, count, hex);
+        H3Index base = buildIndex(CELL_MODE, 0, baseCell, NULL);
+        int64_t count;
+        must(H3_EXPORT(cellToChildrenSize)(base, res, &count));
+        H3Index *cells = calloc((size_t)count, sizeof *cells);
+        if (!cells) {
+            fail("out of memory");
+        }
+        must(H3_EXPORT(cellToChildren)(base, res, cells));
+        qsort(cells, (size_t)count, sizeof *cells, compareIndexes);
+        for (int64_t i = 0; i < count; i++) {
+            digestCell(&line, cells[i], res, stream);
+        }
+        free(cells);
     }
     free(line.buf);
 }
 
-/* parseBaseCellRow reads the fields of one digests/baseCells.jsonl line as
- * this program writes them. */
-static bool parseBaseCellRow(const char *row, int *res, int *baseCell, int64_t *count,
-                             char hex[NUM_STREAMS][65]) {
-    if (sscanf(row, "{\"res\":%d,\"baseCell\":%d,\"count\":%" SCNd64, res, baseCell, count) != 3) {
-        return false;
+/* ---- sampled subjects (README.md, "digests/samples.jsonl") ---- */
+
+/* crossesFaces reports whether a cell intersects more than one icosahedron
+ * face. */
+static bool crossesFaces(H3Index h) {
+    int faceCount;
+    must(H3_EXPORT(maxFaceCount)(h, &faceCount));
+    int faces[NUM_ICOSA_FACES];
+    for (int i = 0; i < NUM_ICOSA_FACES; i++) {
+        faces[i] = -1;
     }
-    for (int i = 0; i < NUM_STREAMS; i++) {
-        char key[32];
-        snprintf(key, sizeof key, "\"%s\":\"", STREAM_KEYS[i]);
-        const char *value = strstr(row, key);
-        if (!value) {
-            if (i == S_POLYGONS && !hasPolygons(*res)) {
-                hex[i][0] = '\0';
-                continue;
+    must(H3_EXPORT(getIcosahedronFaces)(h, faces));
+    int found = 0;
+    for (int i = 0; i < faceCount; i++) {
+        if (faces[i] >= 0) {
+            found++;
+        }
+    }
+    return found > 1;
+}
+
+/* sortedChildren writes a cell's children at res, the next resolution, in
+ * ascending order and returns how many there are. */
+static int sortedChildren(H3Index h, int res, H3Index children[NUM_DIGITS]) {
+    int64_t size;
+    must(H3_EXPORT(cellToChildrenSize)(h, res, &size));
+    must(H3_EXPORT(cellToChildren)(h, res, children));
+    qsort(children, (size_t)size, sizeof *children, compareIndexes);
+    return (int)size;
+}
+
+/* sortedPentagons writes the pentagons of res in ascending order. */
+static void sortedPentagons(int res, H3Index pentagons[NUM_PENTAGONS]) {
+    must(H3_EXPORT(getPentagons)(res, pentagons));
+    qsort(pentagons, NUM_PENTAGONS, sizeof *pentagons, compareIndexes);
+}
+
+/* edgeWalk descends from a base cell that crosses a face edge, at each
+ * resolution stepping to a child that crosses one too, or to any child when
+ * none does. */
+static H3Index edgeWalk(Splitmix64 *rng, int res, const H3Index *edgeBaseCells,
+                        int numEdgeBaseCells) {
+    H3Index cell = edgeBaseCells[drawN(rng, numEdgeBaseCells)];
+    for (int r = 1; r <= res; r++) {
+        H3Index children[NUM_DIGITS];
+        int numChildren = sortedChildren(cell, r, children);
+        H3Index crossing[NUM_DIGITS];
+        int numCrossing = 0;
+        for (int i = 0; i < numChildren; i++) {
+            if (crossesFaces(children[i])) {
+                crossing[numCrossing++] = children[i];
             }
-            return false;
         }
-        value += strlen(key);
-        if (strlen(value) < 64) {
-            return false;
-        }
-        memcpy(hex[i], value, 64);
-        hex[i][64] = '\0';
+        cell = numCrossing ? crossing[drawN(rng, numCrossing)]
+                           : children[drawN(rng, numChildren)];
     }
-    return true;
+    return cell;
 }
 
-/* writeResolutionRow reads base-cell rows from stdin and prints the
- * resolution row they combine to. */
-static void writeResolutionRow(int res) {
-    ResolutionDigest digest;
-    resolutionInit(&digest);
-    char row[8192];
-    while (fgets(row, sizeof row, stdin)) {
-        int rowRes, baseCell;
-        int64_t count;
-        char hex[NUM_STREAMS][65];
-        if (!parseBaseCellRow(row, &rowRes, &baseCell, &count, hex)) {
-            fail("malformed base-cell row");
-        }
-        if (rowRes == res) {
-            resolutionAdd(&digest, res, baseCell, count, hex);
-        }
+/* pentagonDescent starts at a pentagon of a coarser resolution and steps to
+ * a uniformly drawn child down to res. */
+static H3Index pentagonDescent(Splitmix64 *rng, int res) {
+    int startRes = drawN(rng, res);
+    H3Index pentagons[NUM_PENTAGONS];
+    sortedPentagons(startRes, pentagons);
+    H3Index cell = pentagons[drawN(rng, NUM_PENTAGONS)];
+    for (int r = startRes + 1; r <= res; r++) {
+        H3Index children[NUM_DIGITS];
+        int numChildren = sortedChildren(cell, r, children);
+        cell = children[drawN(rng, numChildren)];
     }
-    printResolutionRow(stdout, res, &digest);
+    return cell;
 }
 
-/* drawPattern draws one 64-bit word for the validity stream (README,
+/* writeSampleText writes one stream to stdout: a line for each of the first
+ * count sampled subjects of res (README.md, "digests/samples.jsonl"). */
+static void writeSampleText(uint64_t seed, int stream, int res, int64_t count) {
+    Line line = {0};
+    int64_t written = 0;
+
+    H3Index pentagons[NUM_PENTAGONS];
+    sortedPentagons(res, pentagons);
+    for (int i = 0; i < NUM_PENTAGONS && written < count; i++) {
+        H3Index disk[1 + 3 * SAMPLES_PENTAGON_DISK *
+                             (SAMPLES_PENTAGON_DISK + 1)] = {0};
+        must(H3_EXPORT(gridDisk)(pentagons[i], SAMPLES_PENTAGON_DISK, disk));
+        IndexList cells = {0};
+        for (size_t j = 0; j < sizeof disk / sizeof disk[0]; j++) {
+            if (disk[j]) {
+                push(&cells, disk[j]);
+            }
+        }
+        sortAndDedup(&cells);
+        for (size_t j = 0; j < cells.len && written < count; j++) {
+            digestCell(&line, cells.items[j], res, stream);
+            written++;
+        }
+        free(cells.items);
+    }
+
+    H3Index edgeBaseCells[NUM_BASE_CELLS];
+    int numEdgeBaseCells = 0;
+    for (int baseCell = 0; baseCell < NUM_BASE_CELLS; baseCell++) {
+        H3Index base = buildIndex(CELL_MODE, 0, baseCell, NULL);
+        if (crossesFaces(base)) {
+            edgeBaseCells[numEdgeBaseCells++] = base;
+        }
+    }
+
+    Splitmix64 rng = {seed + (uint64_t)res};
+    for (; written < count; written++) {
+        int kind = drawN(&rng, SAMPLE_KINDS);
+        H3Index cell;
+        if (kind == 0) {
+            cell = edgeWalk(&rng, res, edgeBaseCells, numEdgeBaseCells);
+        } else if (kind == 1) {
+            cell = pentagonDescent(&rng, res);
+        } else {
+            cell = drawValidCell(&rng, res);
+        }
+        digestCell(&line, cell, res, stream);
+    }
+    free(line.buf);
+}
+
+/* drawPattern draws one 64-bit word for the validity stream (README.md,
  * "digests/patterns.jsonl"): uniform, or a valid cell with one field
  * mutated. */
 static uint64_t drawPattern(Splitmix64 *rng) {
@@ -1831,16 +1774,20 @@ static uint64_t drawPattern(Splitmix64 *rng) {
     uint64_t cell = drawValidCell(rng, drawN(rng, MAX_RES + 1));
     switch (kind) {
         case 1:
-            return setField(cell, MODE_OFFSET, 4, (uint64_t)drawN(rng, NUM_MODES));
+            return setField(cell, MODE_OFFSET, 4,
+                            (uint64_t)drawN(rng, NUM_MODES));
         case 2:
             return setField(cell, RESERVED_OFFSET, 3, (uint64_t)drawN(rng, 8));
         case 3:
-            return setField(cell, RES_OFFSET, 4, (uint64_t)drawN(rng, MAX_RES + 1));
+            return setField(cell, RES_OFFSET, 4,
+                            (uint64_t)drawN(rng, MAX_RES + 1));
         case 4:
-            return setField(cell, BASE_CELL_OFFSET, 7, (uint64_t)drawN(rng, 128));
+            return setField(cell, BASE_CELL_OFFSET, 7,
+                            (uint64_t)drawN(rng, 128));
         case 5: {
             int position = 1 + drawN(rng, MAX_RES);
-            return setField(cell, digitShift(position), DIGIT_BITS, (uint64_t)drawN(rng, NUM_DIGITS + 1));
+            return setField(cell, digitShift(position), DIGIT_BITS,
+                            (uint64_t)drawN(rng, NUM_DIGITS + 1));
         }
         case 6:
             return cell | HIGH_BIT;
@@ -1852,84 +1799,37 @@ static uint64_t drawPattern(Splitmix64 *rng) {
     }
 }
 
-/* writePatternsFile writes digests/patterns.jsonl: one validity digest per
- * tier, each over the first PATTERN_COUNTS[tier] patterns of one stream. */
-static void writePatternsFile(const char *outDir, uint64_t seed, FileInfo *info) {
-    char *path = joinPath(outDir, info->name);
-    FILE *out = createFile(path);
+/* writePatternText writes the validity stream to stdout: one line for each
+ * of the first count patterns (README.md, "digests/patterns.jsonl"). */
+static void writePatternText(uint64_t seed, int64_t count) {
     Splitmix64 rng = {seed};
-    Sha256 digest;
-    sha256Init(&digest);
     Line line = {0};
-    int tier = 0;
-
-    for (int64_t n = 1; n <= PATTERN_COUNTS[PATTERN_TIERS - 1]; n++) {
+    for (int64_t n = 1; n <= count; n++) {
         uint64_t word = drawPattern(&rng);
         char buf[32];
         snprintf(buf, sizeof buf, "%" PRIx64, word);
         line.len = 0;
         lineAppend(&line, buf);
-        lineInt(&line, isValidCell(word));
-        lineInt(&line, isValidIndex(word));
-        lineInt(&line, isValidDirectedEdge(word));
-        lineInt(&line, isValidVertex(word));
+        lineInt(&line, H3_EXPORT(isValidCell)(word));
+        lineInt(&line, H3_EXPORT(isValidIndex)(word));
+        lineInt(&line, H3_EXPORT(isValidDirectedEdge)(word));
+        lineInt(&line, H3_EXPORT(isValidVertex)(word));
         lineAppend(&line, "\n");
-        sha256Update(&digest, (const uint8_t *)line.buf, line.len);
-
-        if (n == PATTERN_COUNTS[tier]) {
-            Sha256 snapshot = digest;
-            char hex[65];
-            sha256Final(&snapshot, hex);
-            fprintf(out, "{\"count\":%" PRId64 ",\"digests\":{\"validity\":\"%s\"}}\n", n, hex);
-            tier++;
+        if (fwrite(line.buf, 1, line.len, stdout) != line.len) {
+            fail("write");
         }
     }
-
     free(line.buf);
-    if (fclose(out)) {
-        fail("write");
-    }
-    describeFile(path, info);
-    free(path);
 }
 
-/* writeDigestsFiles writes, for every resolution 0..DIGESTS_MAX_RES, one
- * line of per-resolution digests and 122 lines of per-base-cell digests. */
-static void writeDigestsFiles(const char *outDir, FileInfo *resInfo, FileInfo *baseInfo) {
-    char *resPath = joinPath(outDir, resInfo->name);
-    char *basePath = joinPath(outDir, baseInfo->name);
-    FILE *resOut = createFile(resPath);
-    FILE *baseOut = createFile(basePath);
-    Line line = {0};
-
-    for (int res = 0; res <= DIGESTS_MAX_RES; res++) {
-        ResolutionDigest resolution;
-        resolutionInit(&resolution);
-        for (int baseCell = 0; baseCell < NUM_BASE_CELLS; baseCell++) {
-            char hex[NUM_STREAMS][65];
-            int64_t count = digestBaseCell(res, baseCell, &line, hex);
-            printBaseCellRow(baseOut, res, baseCell, count, hex);
-            resolutionAdd(&resolution, res, baseCell, count, hex);
-        }
-        printResolutionRow(resOut, res, &resolution);
-    }
-
-    free(line.buf);
-    if (fclose(resOut) || fclose(baseOut)) {
-        fail("write");
-    }
-    describeFile(resPath, resInfo);
-    describeFile(basePath, baseInfo);
-    free(resPath);
-    free(basePath);
-}
-
-/* ---- floats group (README, "floats/") ---- */
+/* ---- floats group (README.md, "floats/") ---- */
 
 static FILE *createFile(const char *path);
 
 /* printDouble prints a binary64 with enough digits to round-trip. */
-static void printDouble(FILE *out, double value) { fprintf(out, "%.17g", value); }
+static void printDouble(FILE *out, double value) {
+    fprintf(out, "%.17g", value);
+}
 
 /* printDegrees prints a point already held in degrees. */
 static void printDegrees(FILE *out, double lat, double lng) {
@@ -1937,7 +1837,8 @@ static void printDegrees(FILE *out, double lat, double lng) {
 }
 
 /* printMeasure prints a key and a measurement, or its error. */
-static void printMeasure(FILE *out, const char *key, H3Error err, double value) {
+static void printMeasure(FILE *out, const char *key, H3Error err,
+                         double value) {
     fprintf(out, ",\"%s\":", key);
     if (err) {
         printError(out, err);
@@ -1948,12 +1849,12 @@ static void printMeasure(FILE *out, const char *key, H3Error err, double value) 
 
 static void writeFloatCellRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     (void)rng;
-    int res = getResolution(h);
+    int res = H3_EXPORT(getResolution)(h);
 
     LatLng center;
-    must(cellToLatLng(h, &center));
+    must(H3_EXPORT(cellToLatLng)(h, &center));
     CellBoundary boundary;
-    must(cellToBoundary(h, &boundary));
+    must(H3_EXPORT(cellToBoundary)(h, &boundary));
 
     fputs("{\"index\":", out);
     printIndex(out, h);
@@ -1963,23 +1864,30 @@ static void writeFloatCellRecord(FILE *out, H3Index h, Splitmix64 *rng) {
     printLoop(out, boundary.verts, boundary.numVerts);
 
     double area;
-    must(cellAreaRads2(h, &area));
+    must(H3_EXPORT(cellAreaRads2)(h, &area));
     printMeasure(out, "areaRads2", E_SUCCESS, area);
-    must(cellAreaKm2(h, &area));
+    must(H3_EXPORT(cellAreaKm2)(h, &area));
     printMeasure(out, "areaKm2", E_SUCCESS, area);
-    must(cellAreaM2(h, &area));
+    must(H3_EXPORT(cellAreaM2)(h, &area));
     printMeasure(out, "areaM2", E_SUCCESS, area);
 
     /* Interior points halfway from the center to each boundary vertex,
      * computed in degrees so the file holds exactly what was used. */
     int interiorRes = res + 2 > MAX_RES ? MAX_RES : res + 2;
-    double centerLat = radsToDegs(center.lat);
-    double centerLng = radsToDegs(center.lng);
+    double centerLat = H3_EXPORT(radsToDegs)(center.lat);
+    double centerLng = H3_EXPORT(radsToDegs)(center.lng);
     double lats[MAX_CELL_BNDRY_VERTS];
     double lngs[MAX_CELL_BNDRY_VERTS];
     for (int i = 0; i < boundary.numVerts; i++) {
-        lats[i] = centerLat + FLOATS_INTERIOR * (radsToDegs(boundary.verts[i].lat) - centerLat);
-        lngs[i] = wrapDegrees(centerLng + FLOATS_INTERIOR * wrapDegrees(radsToDegs(boundary.verts[i].lng) - centerLng));
+        lats[i] =
+            centerLat +
+            FLOATS_INTERIOR *
+                (H3_EXPORT(radsToDegs)(boundary.verts[i].lat) - centerLat);
+        lngs[i] = wrapDegrees(
+            centerLng +
+            FLOATS_INTERIOR *
+                wrapDegrees(H3_EXPORT(radsToDegs)(boundary.verts[i].lng) -
+                            centerLng));
     }
 
     fprintf(out, ",\"interiorRes\":%d,\"interior\":[", interiorRes);
@@ -1994,9 +1902,10 @@ static void writeFloatCellRecord(FILE *out, H3Index h, Splitmix64 *rng) {
         if (i) {
             fputc(',', out);
         }
-        LatLng point = {degsToRads(lats[i]), degsToRads(lngs[i])};
+        LatLng point = {H3_EXPORT(degsToRads)(lats[i]),
+                        H3_EXPORT(degsToRads)(lngs[i])};
         H3Index cell;
-        must(latLngToCell(&point, interiorRes, &cell));
+        must(H3_EXPORT(latLngToCell)(&point, interiorRes, &cell));
         printIndex(out, cell);
     }
     fputs("]}\n", out);
@@ -2004,7 +1913,7 @@ static void writeFloatCellRecord(FILE *out, H3Index h, Splitmix64 *rng) {
 
 static void writeFloatEdgeSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     H3Index edges[NUM_HEX_EDGES] = {0};
-    must(originToDirectedEdges(h, edges));
+    must(H3_EXPORT(originToDirectedEdges)(h, edges));
     bool emitted[NUM_HEX_EDGES] = {false};
     for (int draw = 0; draw < FLOATS_DRAWS_PER_CELL; draw++) {
         int slot = (int)drawN(rng, NUM_HEX_EDGES);
@@ -2017,14 +1926,14 @@ static void writeFloatEdgeSubject(FILE *out, H3Index h, Splitmix64 *rng) {
         fputs("{\"index\":", out);
         printIndex(out, edge);
         double length;
-        must(edgeLengthRads(edge, &length));
+        must(H3_EXPORT(edgeLengthRads)(edge, &length));
         printMeasure(out, "lengthRads", E_SUCCESS, length);
-        must(edgeLengthKm(edge, &length));
+        must(H3_EXPORT(edgeLengthKm)(edge, &length));
         printMeasure(out, "lengthKm", E_SUCCESS, length);
-        must(edgeLengthM(edge, &length));
+        must(H3_EXPORT(edgeLengthM)(edge, &length));
         printMeasure(out, "lengthM", E_SUCCESS, length);
         CellBoundary boundary;
-        must(directedEdgeToBoundary(edge, &boundary));
+        must(H3_EXPORT(directedEdgeToBoundary)(edge, &boundary));
         fputs(",\"boundary\":", out);
         printLoop(out, boundary.verts, boundary.numVerts);
         fputs("}\n", out);
@@ -2033,7 +1942,7 @@ static void writeFloatEdgeSubject(FILE *out, H3Index h, Splitmix64 *rng) {
 
 static void writeFloatVertexSubject(FILE *out, H3Index h, Splitmix64 *rng) {
     H3Index vertexes[NUM_VERTEX_NUMBERS] = {0};
-    must(cellToVertexes(h, vertexes));
+    must(H3_EXPORT(cellToVertexes)(h, vertexes));
     bool emitted[NUM_VERTEX_NUMBERS] = {false};
     for (int draw = 0; draw < FLOATS_DRAWS_PER_CELL; draw++) {
         int slot = (int)drawN(rng, NUM_VERTEX_NUMBERS);
@@ -2042,7 +1951,7 @@ static void writeFloatVertexSubject(FILE *out, H3Index h, Splitmix64 *rng) {
         }
         emitted[slot] = true;
         LatLng point;
-        must(vertexToLatLng(vertexes[slot], &point));
+        must(H3_EXPORT(vertexToLatLng)(vertexes[slot], &point));
         fputs("{\"index\":", out);
         printIndex(out, vertexes[slot]);
         fputs(",\"latLng\":", out);
@@ -2054,8 +1963,8 @@ static void writeFloatVertexSubject(FILE *out, H3Index h, Splitmix64 *rng) {
 static void writeDistanceRecord(FILE *out, H3Index origin, H3Index target) {
     LatLng a;
     LatLng b;
-    must(cellToLatLng(origin, &a));
-    must(cellToLatLng(target, &b));
+    must(H3_EXPORT(cellToLatLng)(origin, &a));
+    must(H3_EXPORT(cellToLatLng)(target, &b));
     fputs("{\"index\":", out);
     printIndex(out, origin);
     fputs(",\"target\":", out);
@@ -2064,9 +1973,11 @@ static void writeDistanceRecord(FILE *out, H3Index origin, H3Index target) {
     printLatLng(out, a);
     fputs(",\"b\":", out);
     printLatLng(out, b);
-    printMeasure(out, "rads", E_SUCCESS, greatCircleDistanceRads(&a, &b));
-    printMeasure(out, "km", E_SUCCESS, greatCircleDistanceKm(&a, &b));
-    printMeasure(out, "m", E_SUCCESS, greatCircleDistanceM(&a, &b));
+    printMeasure(out, "rads", E_SUCCESS,
+                 H3_EXPORT(greatCircleDistanceRads)(&a, &b));
+    printMeasure(out, "km", E_SUCCESS,
+                 H3_EXPORT(greatCircleDistanceKm)(&a, &b));
+    printMeasure(out, "m", E_SUCCESS, H3_EXPORT(greatCircleDistanceM)(&a, &b));
     fputs("}\n", out);
 }
 
@@ -2078,16 +1989,17 @@ static void writeDistanceRecord(FILE *out, H3Index origin, H3Index target) {
 static bool nearlyAntipodal(H3Index origin, H3Index target) {
     LatLng a;
     LatLng b;
-    must(cellToLatLng(origin, &a));
-    must(cellToLatLng(target, &b));
-    return greatCircleDistanceRads(&a, &b) > FLOATS_PI - FLOATS_ANTIPODE_MARGIN;
+    must(H3_EXPORT(cellToLatLng)(origin, &a));
+    must(H3_EXPORT(cellToLatLng)(target, &b));
+    return H3_EXPORT(greatCircleDistanceRads)(&a, &b) >
+           FLOATS_PI - FLOATS_ANTIPODE_MARGIN;
 }
 
 static void writeDistanceSubject(FILE *out, H3Index origin, Splitmix64 *rng) {
     H3Index near = drawDiskTarget(rng, origin, MAX_DISK_K);
-    H3Index far = drawValidCell(rng, getResolution(origin));
+    H3Index far = drawValidCell(rng, H3_EXPORT(getResolution)(origin));
     while (nearlyAntipodal(origin, far)) {
-        far = drawValidCell(rng, getResolution(origin));
+        far = drawValidCell(rng, H3_EXPORT(getResolution)(origin));
     }
     writeDistanceRecord(out, origin, near);
     if (far != near) {
@@ -2103,13 +2015,13 @@ static void writeFloatResolutionsFile(const char *outDir, FileInfo *info) {
     for (int res = 0; res <= MAX_RES + 1; res++) {
         fprintf(out, "{\"res\":%d", res);
         double value = 0;
-        H3Error err = getHexagonAreaAvgKm2(res, &value);
+        H3Error err = H3_EXPORT(getHexagonAreaAvgKm2)(res, &value);
         printMeasure(out, "hexagonAreaKm2", err, value);
-        err = getHexagonAreaAvgM2(res, &value);
+        err = H3_EXPORT(getHexagonAreaAvgM2)(res, &value);
         printMeasure(out, "hexagonAreaM2", err, value);
-        err = getHexagonEdgeLengthAvgKm(res, &value);
+        err = H3_EXPORT(getHexagonEdgeLengthAvgKm)(res, &value);
         printMeasure(out, "edgeLengthKm", err, value);
-        err = getHexagonEdgeLengthAvgM(res, &value);
+        err = H3_EXPORT(getHexagonEdgeLengthAvgM)(res, &value);
         printMeasure(out, "edgeLengthM", err, value);
         fputs("}\n", out);
     }
@@ -2129,13 +2041,17 @@ typedef struct {
 static FILE *createFile(const char *path) {
     FILE *out = fopen(path, "wb");
     if (!out) {
-        fprintf(stderr, "gen: could not create %s (does its directory exist?)\n", path);
+        fprintf(
+            stderr,
+            "gen: could not create %s (does its directory exist?)\n",
+            path);
         exit(1);
     }
     return out;
 }
 
-static void writeIndexGroup(const char *outDir, uint64_t seed, IndexGroup *group) {
+static void writeIndexGroup(const char *outDir, uint64_t seed,
+                            IndexGroup *group) {
     Splitmix64 rng = {seed};
     IndexList list = {0};
     group->sample(&list, &rng);
@@ -2154,8 +2070,9 @@ static void writeIndexGroup(const char *outDir, uint64_t seed, IndexGroup *group
     free(path);
 }
 
-static void writeManifest(const char *outDir, const char *version, uint64_t seed,
-                          const FileInfo *files, size_t numFiles) {
+static void writeManifest(const char *outDir, const char *version,
+                          uint64_t seed, const FileInfo *files,
+                          size_t numFiles) {
     char *path = joinPath(outDir, "manifest.json");
     FILE *out = fopen(path, "wb");
     if (!out) {
@@ -2163,15 +2080,20 @@ static void writeManifest(const char *outDir, const char *version, uint64_t seed
     }
     fprintf(out,
             "{\n"
-            "  \"format\": \"" FORMAT_VERSION "\",\n"
+            "  \"format\": \"" FORMAT_VERSION
+            "\",\n"
             "  \"h3Version\": \"%s\",\n"
             "  \"generator\": {\n"
-            "    \"name\": \"" GENERATOR_NAME "\",\n"
-            "    \"seed\": %" PRIu64 "\n"
+            "    \"name\": \"" GENERATOR_NAME
+            "\",\n"
+            "    \"seed\": %" PRIu64
+            "\n"
             "  },\n"
             "  \"tolerances\": {\n"
-            "    \"angularDeg\": " ANGULAR_DEG_TOLERANCE ",\n"
-            "    \"relative\": " RELATIVE_TOLERANCE "\n"
+            "    \"angularDeg\": " ANGULAR_DEG_TOLERANCE
+            ",\n"
+            "    \"relative\": " RELATIVE_TOLERANCE
+            "\n"
             "  },\n"
             "  \"files\": {\n",
             version, seed);
@@ -2181,7 +2103,8 @@ static void writeManifest(const char *outDir, const char *version, uint64_t seed
                 "      \"records\": %ld,\n"
                 "      \"sha256\": \"%s\"\n"
                 "    }%s\n",
-                files[i].name, files[i].records, files[i].sha256, i + 1 < numFiles ? "," : "");
+                files[i].name, files[i].records, files[i].sha256,
+                i + 1 < numFiles ? "," : "");
     }
     fputs("  }\n}\n", out);
     if (fclose(out)) {
@@ -2190,7 +2113,42 @@ static void writeManifest(const char *outDir, const char *version, uint64_t seed
     free(path);
 }
 
-/* ---- curated files (README, "Curated files") ---- */
+/* ---- group selection (-g) ---- */
+
+#define MAX_SELECTED 32
+
+static const char *selectedNames[MAX_SELECTED];
+static int numSelected = 0;
+
+/* selected reports whether a record file is part of this run: every file
+ * when -g was not given, otherwise the files named by -g or whose directory
+ * -g named. */
+static bool selected(const char *file) {
+    if (numSelected == 0) {
+        return true;
+    }
+    const char *slash = strchr(file, '/');
+    size_t dirLen = slash ? (size_t)(slash - file) : strlen(file);
+    for (int i = 0; i < numSelected; i++) {
+        const char *name = selectedNames[i];
+        if (!strcmp(name, file)) {
+            return true;
+        }
+        if (strlen(name) == dirLen && !strncmp(name, file, dirLen)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void selectGroup(const char *name) {
+    if (numSelected == MAX_SELECTED) {
+        fail("too many -g options");
+    }
+    selectedNames[numSelected++] = name;
+}
+
+/* ---- curated files (README.md, "Curated files") ---- */
 
 #define COUNT(array) (sizeof(array) / sizeof((array)[0]))
 #define NUM_CURATED_FILES 7
@@ -2199,42 +2157,21 @@ static void writeManifest(const char *outDir, const char *version, uint64_t seed
 /* Indexes from the reference's own tests and command-line fixtures, plus
  * hand-built traps, in the order README.md lists them. */
 static const uint64_t CURATED_INSPECTION[] = {
-    UINT64_C(0x85283473fffffff), UINT64_C(0x85283473ffff),     UINT64_C(0x115283473fffffff),
-    UINT64_C(0x22528340bfffffff), UINT64_C(0x8f754e64992d6d6), UINT64_C(0x81743ffffffffff),
-    UINT64_C(0x8928342e20fffff), UINT64_C(0x5),                UINT64_C(0x200f202020202020),
-    UINT64_C(0x80c3fffffffffff),  UINT64_C(0x8f283080dcb0ae2), UINT64_C(0x88283080ddfffff),
-    UINT64_C(0x81083ffffffffff),  UINT64_C(0x81087ffffffffff), UINT64_C(0x82080ffffffffff),
-    UINT64_C(0x8029fffffffffff),  UINT64_C(0x85283472fffffff),
-};
-
-/* Cells on the antimeridian: the three straddling and non-straddling pairs
- * from the reference's cellArea tests, then the cell containing (lat, 180)
- * at every resolution for lat 0, 45 and -60. Their areas depend on the
- * reference subtracting edge longitudes on one side of +-180. */
-static const uint64_t CURATED_FLOATS[] = {
-    UINT64_C(0x8d056898db628bf), UINT64_C(0x8d056898db62d7f), UINT64_C(0x8e32b605c51e067),
-    UINT64_C(0x8e32b605c51e15f), UINT64_C(0x8f7f809893b5b9d), UINT64_C(0x8f7f809893b5b9c),
-    UINT64_C(0x807ffffffffffff),  UINT64_C(0x817ebffffffffff), UINT64_C(0x827eb7fffffffff),
-    UINT64_C(0x837eb5fffffffff),  UINT64_C(0x847eb57ffffffff), UINT64_C(0x857eb573fffffff),
-    UINT64_C(0x867eb5727ffffff),  UINT64_C(0x877eb5722ffffff), UINT64_C(0x887eb57221fffff),
-    UINT64_C(0x897eb57221bffff),  UINT64_C(0x8a7eb57221a7fff), UINT64_C(0x8b7eb57221a2fff),
-    UINT64_C(0x8c7eb57221a2bff),  UINT64_C(0x8d7eb57221a2bbf), UINT64_C(0x8e7eb57221a2bb7),
-    UINT64_C(0x8f7eb57221a2bb0),  UINT64_C(0x8023fffffffffff), UINT64_C(0x81227ffffffffff),
-    UINT64_C(0x822267fffffffff),  UINT64_C(0x832261fffffffff), UINT64_C(0x842261bffffffff),
-    UINT64_C(0x852261abfffffff),  UINT64_C(0x862261a9fffffff), UINT64_C(0x872261a9dffffff),
-    UINT64_C(0x882261a9d5fffff),  UINT64_C(0x892261a9d5bffff), UINT64_C(0x8a2261a9d5b7fff),
-    UINT64_C(0x8b2261a9d5b3fff),  UINT64_C(0x8c2261a9d5b37ff), UINT64_C(0x8d2261a9d5b373f),
-    UINT64_C(0x8e2261a9d5b3707),  UINT64_C(0x8f2261a9d5b3701), UINT64_C(0x80ebfffffffffff),
-    UINT64_C(0x81eabffffffffff),  UINT64_C(0x82eab7fffffffff), UINT64_C(0x83eab6fffffffff),
-    UINT64_C(0x84eab63ffffffff),  UINT64_C(0x85eab637fffffff), UINT64_C(0x86eab634fffffff),
-    UINT64_C(0x87eab6348ffffff),  UINT64_C(0x88eab63487fffff), UINT64_C(0x89eab634873ffff),
-    UINT64_C(0x8aeab634872ffff),  UINT64_C(0x8beab634872dfff), UINT64_C(0x8ceab634872d3ff),
-    UINT64_C(0x8deab634872d2bf),  UINT64_C(0x8eeab634872d2b7), UINT64_C(0x8feab634872d2b4),
+    UINT64_C(0x85283473fffffff),  UINT64_C(0x85283473ffff),
+    UINT64_C(0x115283473fffffff), UINT64_C(0x22528340bfffffff),
+    UINT64_C(0x8f754e64992d6d6),  UINT64_C(0x81743ffffffffff),
+    UINT64_C(0x8928342e20fffff),  UINT64_C(0x5),
+    UINT64_C(0x200f202020202020), UINT64_C(0x80c3fffffffffff),
+    UINT64_C(0x8f283080dcb0ae2),  UINT64_C(0x88283080ddfffff),
+    UINT64_C(0x81083ffffffffff),  UINT64_C(0x81087ffffffffff),
+    UINT64_C(0x82080ffffffffff),  UINT64_C(0x8029fffffffffff),
+    UINT64_C(0x85283472fffffff),
 };
 
 static const uint64_t CURATED_HIERARCHY[] = {
-    UINT64_C(0x88283080ddfffff), UINT64_C(0x8f283080dcb0ae2), UINT64_C(0x81083ffffffffff),
-    UINT64_C(0x820807fffffffff), UINT64_C(0x85283473fffffff), UINT64_C(0x80c3fffffffffff),
+    UINT64_C(0x88283080ddfffff), UINT64_C(0x8f283080dcb0ae2),
+    UINT64_C(0x81083ffffffffff), UINT64_C(0x820807fffffffff),
+    UINT64_C(0x85283473fffffff), UINT64_C(0x80c3fffffffffff),
     UINT64_C(0x8928342e20fffff), UINT64_C(0x8029fffffffffff),
 };
 
@@ -2284,45 +2221,76 @@ typedef struct {
 
 static const CuratedSet CURATED_SETS[] = {
     {"compact_test1", 6,
-     "85283473fffffff 85283447fffffff 8528347bfffffff 85283463fffffff 85283477fffffff "
-     "8528340ffffffff 8528340bfffffff 85283457fffffff 85283443fffffff 8528344ffffffff "
-     "852836b7fffffff 8528346bfffffff 8528346ffffffff 85283467fffffff 8528342bfffffff "
+     "85283473fffffff 85283447fffffff 8528347bfffffff 85283463fffffff "
+     "85283477fffffff "
+     "8528340ffffffff 8528340bfffffff 85283457fffffff 85283443fffffff "
+     "8528344ffffffff "
+     "852836b7fffffff 8528346bfffffff 8528346ffffffff 85283467fffffff "
+     "8528342bfffffff "
      "8528343bfffffff 85283407fffffff 85283403fffffff 8528341bfffffff"},
     {"multipolygon_test3", 6,
-     "8528340bfffffff 85283447fffffff 8528347bfffffff 85283463fffffff 85283477fffffff "
+     "8528340bfffffff 85283447fffffff 8528347bfffffff 85283463fffffff "
+     "85283477fffffff "
      "8528340ffffffff"},
     {"multipolygon_test4", 6,
-     "8528340bfffffff 85283447fffffff 8528347bfffffff 85283463fffffff 85283477fffffff "
+     "8528340bfffffff 85283447fffffff 8528347bfffffff 85283463fffffff "
+     "85283477fffffff "
      "8528340ffffffff 8528840ffffffff"},
     {"multipolygon_test5", 6,
-     "85283473fffffff 85283447fffffff 8528347bfffffff 85283463fffffff 85283477fffffff "
-     "8528340ffffffff 8528340bfffffff 85283457fffffff 85283443fffffff 8528344ffffffff "
-     "852836b7fffffff 8528346bfffffff 8528346ffffffff 85283467fffffff 8528342bfffffff "
-     "8528343bfffffff 85283407fffffff 85283403fffffff 8528341bfffffff 852834cffffffff "
-     "85283453fffffff 8528345bfffffff 8528344bfffffff 852836b3fffffff 852836a3fffffff "
-     "852836a7fffffff 852830d3fffffff 852830d7fffffff 8528309bfffffff 85283093fffffff "
-     "8528342ffffffff 85283423fffffff 85283433fffffff 852834abfffffff 85283417fffffff "
-     "85283413fffffff 852834c7fffffff 852834c3fffffff 852834cbfffffff 8529a927fffffff "
-     "8529a92ffffffff 85283697fffffff 85283687fffffff 852836bbfffffff 852836abfffffff "
-     "852836affffffff 852830dbfffffff 852830c3fffffff 852830c7fffffff 8528308bfffffff "
-     "85283083fffffff 85283097fffffff 8528355bfffffff 85283427fffffff 85283437fffffff "
-     "852834affffffff 852834a3fffffff 852834bbfffffff 8528348ffffffff 8528348bfffffff "
-     "852834d7fffffff 852834d3fffffff 852834dbfffffff 8529a937fffffff 8529a923fffffff "
-     "8529a92bfffffff 85283693fffffff 85283683fffffff 8528368ffffffff 85283617fffffff "
-     "85283607fffffff 85283633fffffff 85283637fffffff 852830cbfffffff 852830cffffffff "
-     "8528301bfffffff 85283013fffffff 8528308ffffffff 85283087fffffff 8528354bfffffff "
-     "85283543fffffff 85283553fffffff 852835cbfffffff 852835dbfffffff 852834a7fffffff "
-     "852834b7fffffff 852834b3fffffff 85283487fffffff 85283483fffffff 8528349bfffffff "
-     "85291a6ffffffff 85291a6bfffffff 8529a9a7fffffff 8529a9affffffff 8529a933fffffff "
-     "8529a93bfffffff 8529a977fffffff 8529a967fffffff 8528369bfffffff 8528368bfffffff "
-     "85283613fffffff 85283603fffffff 8528360ffffffff 8528363bfffffff 85283623fffffff "
-     "85283627fffffff 85283053fffffff 85283057fffffff 8528300bfffffff 85283003fffffff "
-     "85283017fffffff 852830bbfffffff 852830b3fffffff 8528354ffffffff 85283547fffffff "
-     "85283557fffffff 852835cffffffff 852835c3fffffff 852835d3fffffff 85291b6bfffffff "
-     "85291b7bfffffff 85291b4ffffffff 85291b4bfffffff 85283497fffffff 85283493fffffff "
+     "85283473fffffff 85283447fffffff 8528347bfffffff 85283463fffffff "
+     "85283477fffffff "
+     "8528340ffffffff 8528340bfffffff 85283457fffffff 85283443fffffff "
+     "8528344ffffffff "
+     "852836b7fffffff 8528346bfffffff 8528346ffffffff 85283467fffffff "
+     "8528342bfffffff "
+     "8528343bfffffff 85283407fffffff 85283403fffffff 8528341bfffffff "
+     "852834cffffffff "
+     "85283453fffffff 8528345bfffffff 8528344bfffffff 852836b3fffffff "
+     "852836a3fffffff "
+     "852836a7fffffff 852830d3fffffff 852830d7fffffff 8528309bfffffff "
+     "85283093fffffff "
+     "8528342ffffffff 85283423fffffff 85283433fffffff 852834abfffffff "
+     "85283417fffffff "
+     "85283413fffffff 852834c7fffffff 852834c3fffffff 852834cbfffffff "
+     "8529a927fffffff "
+     "8529a92ffffffff 85283697fffffff 85283687fffffff 852836bbfffffff "
+     "852836abfffffff "
+     "852836affffffff 852830dbfffffff 852830c3fffffff 852830c7fffffff "
+     "8528308bfffffff "
+     "85283083fffffff 85283097fffffff 8528355bfffffff 85283427fffffff "
+     "85283437fffffff "
+     "852834affffffff 852834a3fffffff 852834bbfffffff 8528348ffffffff "
+     "8528348bfffffff "
+     "852834d7fffffff 852834d3fffffff 852834dbfffffff 8529a937fffffff "
+     "8529a923fffffff "
+     "8529a92bfffffff 85283693fffffff 85283683fffffff 8528368ffffffff "
+     "85283617fffffff "
+     "85283607fffffff 85283633fffffff 85283637fffffff 852830cbfffffff "
+     "852830cffffffff "
+     "8528301bfffffff 85283013fffffff 8528308ffffffff 85283087fffffff "
+     "8528354bfffffff "
+     "85283543fffffff 85283553fffffff 852835cbfffffff 852835dbfffffff "
+     "852834a7fffffff "
+     "852834b7fffffff 852834b3fffffff 85283487fffffff 85283483fffffff "
+     "8528349bfffffff "
+     "85291a6ffffffff 85291a6bfffffff 8529a9a7fffffff 8529a9affffffff "
+     "8529a933fffffff "
+     "8529a93bfffffff 8529a977fffffff 8529a967fffffff 8528369bfffffff "
+     "8528368bfffffff "
+     "85283613fffffff 85283603fffffff 8528360ffffffff 8528363bfffffff "
+     "85283623fffffff "
+     "85283627fffffff 85283053fffffff 85283057fffffff 8528300bfffffff "
+     "85283003fffffff "
+     "85283017fffffff 852830bbfffffff 852830b3fffffff 8528354ffffffff "
+     "85283547fffffff "
+     "85283557fffffff 852835cffffffff 852835c3fffffff 852835d3fffffff "
+     "85291b6bfffffff "
+     "85291b7bfffffff 85291b4ffffffff 85291b4bfffffff 85283497fffffff "
+     "85283493fffffff "
      "85291a67fffffff 85291a63fffffff"},
     {"pentagon_children", 3,
-     "820807fffffffff 820817fffffffff 82081ffffffffff 820827fffffffff 82082ffffffffff "
+     "820807fffffffff 820817fffffffff 82081ffffffffff 820827fffffffff "
+     "82082ffffffffff "
      "820837fffffffff"},
     {"res0", 1, NULL},
 };
@@ -2330,42 +2298,49 @@ static const CuratedSet CURATED_SETS[] = {
 /* Polygon vertices as lat, lng pairs in degrees. Fixtures the reference
  * holds in radians were converted once with %.17g. */
 static const double SF_VERTS[] = {
-    37.813318999889439, -122.40898669969356, 37.786630199906988, -122.38054369969613,
-    37.719806199904276, -122.35447369969584, 37.707613199904031, -122.51234369969448,
-    37.783587199903444, -122.52471869969825, 37.815157199906039, -122.47987669969707,
+    37.813318999889439,  -122.40898669969356, 37.786630199906988,
+    -122.38054369969613, 37.719806199904276,  -122.35447369969584,
+    37.707613199904031,  -122.51234369969448, 37.783587199903444,
+    -122.52471869969825, 37.815157199906039,  -122.47987669969707,
 };
 static const double SF_HOLE_VERTS[] = {
-    37.786980199908015, -122.44711969969569, 37.766410199904307, -122.45907769969834,
-    37.771068199906722, -122.41370969969519,
+    37.786980199908015,  -122.44711969969569, 37.766410199904307,
+    -122.45907769969834, 37.771068199906722,  -122.41370969969519,
 };
 static const double EMPTY_VERTS[] = {
-    37.813318999889439, -122.40898669968212, 37.813318999946738, -122.40898669968784,
-    37.813319000004029, -122.40898669969356,
+    37.813318999889439,  -122.40898669968212, 37.813318999946738,
+    -122.40898669968784, 37.813319000004029,  -122.40898669969356,
 };
 static const double PRIME_MERIDIAN_VERTS[] = {
-    0.57295779513082323,  0.57295779513082323,  0.57295779513082323,  -0.57295779513082323,
-    -0.57295779513082323, -0.57295779513082323, -0.57295779513082323, 0.57295779513082323,
+    0.57295779513082323,  0.57295779513082323,  0.57295779513082323,
+    -0.57295779513082323, -0.57295779513082323, -0.57295779513082323,
+    -0.57295779513082323, 0.57295779513082323,
 };
 static const double TRANSMERIDIAN_VERTS[] = {
-    0.57295779513082323,  -179.4270422048692, 0.57295779513082323,  179.4270422048692,
-    -0.57295779513082323, 179.4270422048692,  -0.57295779513082323, -179.4270422048692,
+    0.57295779513082323,  -179.4270422048692,   0.57295779513082323,
+    179.4270422048692,    -0.57295779513082323, 179.4270422048692,
+    -0.57295779513082323, -179.4270422048692,
 };
 static const double TRANSMERIDIAN_HOLE_VERTS[] = {
-    0.28647889756541162,  -179.71352110243458, 0.28647889756541162,  179.71352110243458,
-    -0.28647889756541162, 179.71352110243458,  -0.28647889756541162, -179.71352110243458,
+    0.28647889756541162,  -179.71352110243458,  0.28647889756541162,
+    179.71352110243458,   -0.28647889756541162, 179.71352110243458,
+    -0.28647889756541162, -179.71352110243458,
 };
 static const double TRANSMERIDIAN_COMPLEX_VERTS[] = {
-    5.729577951308233,  -179.99942704220487, 5.729577951308233,  179.99942704220487,
-    2.8647889756541165, 168.54084409738351,  -5.729577951308233, 179.99942704220487,
-    -5.729577951308233, -179.99942704220487, -2.8647889756541165, -168.54084409738351,
+    5.729577951308233,   -179.99942704220487, 5.729577951308233,
+    179.99942704220487,  2.8647889756541165,  168.54084409738351,
+    -5.729577951308233,  179.99942704220487,  -5.729577951308233,
+    -179.99942704220487, -2.8647889756541165, -168.54084409738351,
 };
 static const double H3_136_VERTS[] = {
-    5.7691065215330903, 51.112259557918499, 5.7484366798711299, 51.084428587095701,
-    5.7486856571813103, 51.084115610613701, 5.7693966192324702, 51.112087787177096,
+    5.7691065215330903, 51.112259557918499, 5.7484366798711299,
+    51.084428587095701, 5.7486856571813103, 51.084115610613701,
+    5.7693966192324702, 51.112087787177096,
 };
 static const double H3_595_VERTS[] = {
-    37.345793375368473, -121.53625488281249, 37.616407055779923, -121.9317626953125,
-    37.330856613297144, -122.29980468749999, 37.050793129806571, -121.904296875,
+    37.345793375368473, -121.53625488281249, 37.616407055779923,
+    -121.9317626953125, 37.330856613297144,  -122.29980468749999,
+    37.050793129806571, -121.904296875,
 };
 static const double H3JS_67_VERTS[] = {
     -33.13755119234615, -56.25,    -34.30714385628804, -56.25,
@@ -2375,18 +2350,21 @@ static const double H3JS_67_SECOND_VERTS[] = {
     -34.30714385628804, -57.65625, -35.4606699514953,  -57.65625,
     -35.4606699514953,  -59.0625,  -34.30714385628804, -59.0625,
 };
-static const double WEST_HEMISPHERE_VERTS[] = {-90, -180, 90, -180, 90, 0, -90, 0};
-static const double EAST_HEMISPHERE_VERTS[] = {-90, 0, 90, 0, 90, 180, -90, 180};
+static const double WEST_HEMISPHERE_VERTS[] = {-90, -180, 90,  -180,
+                                               90,  0,    -90, 0};
+static const double EAST_HEMISPHERE_VERTS[] = {-90, 0,   90,  0,
+                                               90,  180, -90, 180};
 static const double POINT_VERTS[] = {0, 0};
 static const double LINE_VERTS[] = {0, 0, 57.295779513082323, 0};
 static const double CLI_TRIANGLE_VERTS[] = {
-    37.813318999983238, -122.4089866999972145, 37.7198061999978478, -122.3544736999993603,
-    37.8151571999998453, -122.4798767000009008,
+    37.813318999983238,    -122.4089866999972145, 37.7198061999978478,
+    -122.3544736999993603, 37.8151571999998453,   -122.4798767000009008,
 };
 static const double CLI_DECAGON_VERTS[] = {
-    37.784046, -122.427089, 37.772267, -122.434586, 37.761736, -122.425769, 37.762982, -122.409455,
-    37.752446, -122.400640, 37.753689, -122.384324, 37.765468, -122.376819, 37.776004, -122.385635,
-    37.774761, -122.401954, 37.785293, -122.410771,
+    37.784046,   -122.427089, 37.772267,   -122.434586, 37.761736,
+    -122.425769, 37.762982,   -122.409455, 37.752446,   -122.400640,
+    37.753689,   -122.384324, 37.765468,   -122.376819, 37.776004,
+    -122.385635, 37.774761,   -122.401954, 37.785293,   -122.410771,
 };
 
 typedef struct {
@@ -2434,8 +2412,9 @@ static void finishFile(FILE *out, char *path, FileInfo *info) {
 
 /* writeCuratedIndexes writes one record per index with a group's writer. The
  * generator is fresh and the writers used here draw nothing. */
-static void writeCuratedIndexes(const char *outDir, uint64_t seed, FileInfo *info,
-                                const uint64_t *indexes, size_t count, RecordWriter write) {
+static void writeCuratedIndexes(const char *outDir, uint64_t seed,
+                                FileInfo *info, const uint64_t *indexes,
+                                size_t count, RecordWriter write) {
     Splitmix64 rng = {seed};
     char *path = joinPath(outDir, info->name);
     FILE *out = createFile(path);
@@ -2448,8 +2427,9 @@ static void writeCuratedIndexes(const char *outDir, uint64_t seed, FileInfo *inf
 typedef void (*PairWriter)(FILE *out, H3Index origin, H3Index target);
 
 /* writeCuratedPairs writes one record per origin and target pair. */
-static void writeCuratedPairs(const char *outDir, FileInfo *info, const CuratedPair *pairs,
-                              size_t count, PairWriter write) {
+static void writeCuratedPairs(const char *outDir, FileInfo *info,
+                              const CuratedPair *pairs, size_t count,
+                              PairWriter write) {
     char *path = joinPath(outDir, info->name);
     FILE *out = createFile(path);
     for (size_t i = 0; i < count; i++) {
@@ -2484,7 +2464,7 @@ static void writeCuratedSets(const char *outDir, FileInfo *info) {
             parseCells(CURATED_SETS[i].cells, &input);
         } else {
             H3Index res0[NUM_BASE_CELLS];
-            must(getRes0Cells(res0));
+            must(H3_EXPORT(getRes0Cells)(res0));
             for (int j = 0; j < NUM_BASE_CELLS; j++) {
                 push(&input, res0[j]);
             }
@@ -2500,8 +2480,8 @@ static void writeCuratedSets(const char *outDir, FileInfo *info) {
 /* curatedLoop converts a degree table into a loop in radians. */
 static void curatedLoop(const double *verts, int numVerts, LatLng *loop) {
     for (int i = 0; i < numVerts; i++) {
-        loop[i].lat = degsToRads(verts[2 * i]);
-        loop[i].lng = degsToRads(verts[2 * i + 1]);
+        loop[i].lat = H3_EXPORT(degsToRads)(verts[2 * i]);
+        loop[i].lng = H3_EXPORT(degsToRads)(verts[2 * i + 1]);
     }
 }
 
@@ -2523,125 +2503,307 @@ static void writeCuratedPolygons(const char *outDir, FileInfo *info) {
             polygon.holes = &hole;
         }
         char id[64];
-        snprintf(id, sizeof id, "%s:%d%s", entry->name, entry->res, entry->numHoleVerts ? ":hole" : "");
+        snprintf(id, sizeof id, "%s:%d%s", entry->name, entry->res,
+                 entry->numHoleVerts ? ":hole" : "");
         writeRegionsRecordNamed(out, id, &polygon, entry->res);
     }
     finishFile(out, path, info);
 }
 
-/* writeCuratedFiles writes the seven curated files and their manifest entries. */
-static void writeCuratedFiles(const char *outDir, uint64_t seed, FileInfo *files) {
+/* Cells on the antimeridian: the three straddling and non-straddling pairs
+ * from the reference's cellArea tests, then the cell containing (lat, 180)
+ * at every resolution for lat 0, 45 and -60. Their areas depend on the
+ * reference subtracting edge longitudes on one side of +-180. */
+static const uint64_t CURATED_FLOATS[] = {
+    UINT64_C(0x8d056898db628bf), UINT64_C(0x8d056898db62d7f),
+    UINT64_C(0x8e32b605c51e067), UINT64_C(0x8e32b605c51e15f),
+    UINT64_C(0x8f7f809893b5b9d), UINT64_C(0x8f7f809893b5b9c),
+    UINT64_C(0x807ffffffffffff), UINT64_C(0x817ebffffffffff),
+    UINT64_C(0x827eb7fffffffff), UINT64_C(0x837eb5fffffffff),
+    UINT64_C(0x847eb57ffffffff), UINT64_C(0x857eb573fffffff),
+    UINT64_C(0x867eb5727ffffff), UINT64_C(0x877eb5722ffffff),
+    UINT64_C(0x887eb57221fffff), UINT64_C(0x897eb57221bffff),
+    UINT64_C(0x8a7eb57221a7fff), UINT64_C(0x8b7eb57221a2fff),
+    UINT64_C(0x8c7eb57221a2bff), UINT64_C(0x8d7eb57221a2bbf),
+    UINT64_C(0x8e7eb57221a2bb7), UINT64_C(0x8f7eb57221a2bb0),
+    UINT64_C(0x8023fffffffffff), UINT64_C(0x81227ffffffffff),
+    UINT64_C(0x822267fffffffff), UINT64_C(0x832261fffffffff),
+    UINT64_C(0x842261bffffffff), UINT64_C(0x852261abfffffff),
+    UINT64_C(0x862261a9fffffff), UINT64_C(0x872261a9dffffff),
+    UINT64_C(0x882261a9d5fffff), UINT64_C(0x892261a9d5bffff),
+    UINT64_C(0x8a2261a9d5b7fff), UINT64_C(0x8b2261a9d5b3fff),
+    UINT64_C(0x8c2261a9d5b37ff), UINT64_C(0x8d2261a9d5b373f),
+    UINT64_C(0x8e2261a9d5b3707), UINT64_C(0x8f2261a9d5b3701),
+    UINT64_C(0x80ebfffffffffff), UINT64_C(0x81eabffffffffff),
+    UINT64_C(0x82eab7fffffffff), UINT64_C(0x83eab6fffffffff),
+    UINT64_C(0x84eab63ffffffff), UINT64_C(0x85eab637fffffff),
+    UINT64_C(0x86eab634fffffff), UINT64_C(0x87eab6348ffffff),
+    UINT64_C(0x88eab63487fffff), UINT64_C(0x89eab634873ffff),
+    UINT64_C(0x8aeab634872ffff), UINT64_C(0x8beab634872dfff),
+    UINT64_C(0x8ceab634872d3ff), UINT64_C(0x8deab634872d2bf),
+    UINT64_C(0x8eeab634872d2b7), UINT64_C(0x8feab634872d2b4),
+};
+
+/* writeCuratedFiles writes the seven curated files and their manifest entries.
+ */
+static void writeCuratedFiles(const char *outDir, uint64_t seed,
+                              FileInfo *files) {
     files[0] = (FileInfo){"inspection/curated.jsonl", 0, ""};
-    writeCuratedIndexes(outDir, seed, &files[0], CURATED_INSPECTION, COUNT(CURATED_INSPECTION),
-                        writeInspectionRecord);
+    if (selected(files[0].name)) {
+        writeCuratedIndexes(outDir, seed, &files[0], CURATED_INSPECTION,
+                            COUNT(CURATED_INSPECTION), writeInspectionRecord);
+    }
     files[1] = (FileInfo){"hierarchy/curated.jsonl", 0, ""};
-    writeCuratedIndexes(outDir, seed, &files[1], CURATED_HIERARCHY, COUNT(CURATED_HIERARCHY),
-                        writeHierarchyRecord);
+    if (selected(files[1].name)) {
+        writeCuratedIndexes(outDir, seed, &files[1], CURATED_HIERARCHY,
+                            COUNT(CURATED_HIERARCHY), writeHierarchyRecord);
+    }
     files[2] = (FileInfo){"traversal/curated.jsonl", 0, ""};
-    writeCuratedPairs(outDir, &files[2], CURATED_TRAVERSAL, COUNT(CURATED_TRAVERSAL), writeTraversalPair);
+    if (selected(files[2].name)) {
+        writeCuratedPairs(outDir, &files[2], CURATED_TRAVERSAL,
+                          COUNT(CURATED_TRAVERSAL), writeTraversalPair);
+    }
     files[3] = (FileInfo){"localij/curated.jsonl", 0, ""};
-    writeCuratedPairs(outDir, &files[3], CURATED_LOCALIJ, COUNT(CURATED_LOCALIJ), writeLocalIJRecord);
+    if (selected(files[3].name)) {
+        writeCuratedPairs(outDir, &files[3], CURATED_LOCALIJ,
+                          COUNT(CURATED_LOCALIJ), writeLocalIJRecord);
+    }
     files[4] = (FileInfo){"sets/curated.jsonl", 0, ""};
-    writeCuratedSets(outDir, &files[4]);
+    if (selected(files[4].name)) {
+        writeCuratedSets(outDir, &files[4]);
+    }
     files[5] = (FileInfo){"regions/curated.jsonl", 0, ""};
-    writeCuratedPolygons(outDir, &files[5]);
+    if (selected(files[5].name)) {
+        writeCuratedPolygons(outDir, &files[5]);
+    }
     files[6] = (FileInfo){"floats/curated.jsonl", 0, ""};
-    writeCuratedIndexes(outDir, seed, &files[6], CURATED_FLOATS, COUNT(CURATED_FLOATS),
-                        writeFloatCellRecord);
+    if (selected(files[6].name)) {
+        writeCuratedIndexes(outDir, seed, &files[6], CURATED_FLOATS,
+                            COUNT(CURATED_FLOATS), writeFloatCellRecord);
+    }
 }
 
 /* Every record file of the suite, in manifest order. */
 static const char *const SUITE_FILES[] = {
-    "inspection/cells.jsonl",  "hierarchy/cells.jsonl",     "traversal/cells.jsonl",
-    "unsafe/cells.jsonl",      "edges/cells.jsonl",         "vertexes/cells.jsonl",
-    "localij/pairs.jsonl",
-    "sets/sets.jsonl",         "regions/polygons.jsonl",    "floats/cells.jsonl",
-    "floats/edges.jsonl",      "floats/vertexes.jsonl",     "floats/distances.jsonl",
-    "floats/resolutions.jsonl", "digests/resolutions.jsonl", "digests/baseCells.jsonl",
-    "digests/patterns.jsonl",  "inspection/curated.jsonl",  "hierarchy/curated.jsonl",
-    "traversal/curated.jsonl", "localij/curated.jsonl",     "sets/curated.jsonl",
-    "regions/curated.jsonl",   "floats/curated.jsonl",
+    "inspection/cells.jsonl",    "hierarchy/cells.jsonl",
+    "traversal/cells.jsonl",     "unsafe/cells.jsonl",
+    "edges/cells.jsonl",         "vertexes/cells.jsonl",
+    "localij/pairs.jsonl",       "sets/sets.jsonl",
+    "regions/polygons.jsonl",    "floats/cells.jsonl",
+    "floats/edges.jsonl",        "floats/vertexes.jsonl",
+    "floats/distances.jsonl",    "floats/resolutions.jsonl",
+    "digests/resolutions.jsonl", "digests/patterns.jsonl",
+    "digests/samples.jsonl",     "inspection/curated.jsonl",
+    "hierarchy/curated.jsonl",   "traversal/curated.jsonl",
+    "localij/curated.jsonl",     "sets/curated.jsonl",
+    "regions/curated.jsonl",     "floats/curated.jsonl",
 };
 
-/* writeManifestFromDisk describes every suite file as it is on disk and
- * writes the manifest, so that files produced by several runs (digests.sh)
- * are covered. */
-static void writeManifestFromDisk(const char *outDir, const char *version, uint64_t seed) {
+/* The digests files are assembled by digests.sh from
+ * the text this program streams to stdout. */
+#define NUM_DIGESTS_FILES 3
+
+/* validateSelection fails on a -g name that matches neither a file nor a
+ * directory of SUITE_FILES under the rules selected() applies, so that a
+ * misspelled group cannot produce an empty run and an empty manifest. */
+static void validateSelection(void) {
+    for (int i = 0; i < numSelected; i++) {
+        const char *name = selectedNames[i];
+        bool known = false;
+        for (size_t j = 0; j < COUNT(SUITE_FILES) && !known; j++) {
+            const char *file = SUITE_FILES[j];
+            const char *slash = strchr(file, '/');
+            size_t dirLen = slash ? (size_t)(slash - file) : strlen(file);
+            known = !strcmp(name, file) ||
+                    (strlen(name) == dirLen && !strncmp(name, file, dirLen));
+        }
+        if (!known) {
+            fprintf(stderr, "gen: unknown group or file %s\n", name);
+            exit(1);
+        }
+    }
+}
+
+/* writeManifestFromHashes writes the manifest for the record files named on
+ * stdin, which carries one `<sha256>  <path relative to outDir>` line per
+ * file as `sha256sum` and `cmake -E sha256sum` print them. The files are
+ * listed in suite order whatever order they arrive in. */
+static void writeManifestFromHashes(const char *outDir, const char *version,
+                                    uint64_t seed) {
     FileInfo files[COUNT(SUITE_FILES)];
+    bool hashed[COUNT(SUITE_FILES)] = {false};
     for (size_t i = 0; i < COUNT(SUITE_FILES); i++) {
         files[i] = (FileInfo){SUITE_FILES[i], 0, ""};
+    }
+
+    char row[1024];
+    while (fgets(row, sizeof row, stdin)) {
+        row[strcspn(row, "\r\n")] = '\0';
+        size_t hexLen = strspn(row, "0123456789abcdef");
+        if (hexLen != 64 || (row[64] != ' ' && row[64] != '\t')) {
+            fail("malformed hash line; expected sha256sum output");
+        }
+        /* The name follows the separator and sha256sum's binary marker. */
+        char *name = row + 64 + strspn(row + 64, " \t");
+        if (*name == '*') {
+            name++;
+        }
+        for (char *c = name; *c; c++) {
+            if (*c == '\\') {
+                *c = '/';
+            }
+        }
+        if (!strncmp(name, "./", 2)) {
+            name += 2;
+        }
+        size_t i = 0;
+        while (i < COUNT(SUITE_FILES) && strcmp(name, SUITE_FILES[i]) != 0) {
+            i++;
+        }
+        if (i == COUNT(SUITE_FILES)) {
+            fprintf(stderr, "gen: %s is not a suite file\n", name);
+            exit(1);
+        }
+        memcpy(files[i].sha256, row, 64);
+        files[i].sha256[64] = '\0';
+        hashed[i] = true;
+    }
+
+    size_t numFiles = 0;
+    for (size_t i = 0; i < COUNT(SUITE_FILES); i++) {
+        if (!hashed[i]) {
+            continue;
+        }
         char *path = joinPath(outDir, SUITE_FILES[i]);
         describeFile(path, &files[i]);
         free(path);
+        files[numFiles++] = files[i];
     }
-    writeManifest(outDir, version, seed, files, COUNT(SUITE_FILES));
+    if (!numFiles) {
+        fail("no hash lines on stdin");
+    }
+    writeManifest(outDir, version, seed, files, numFiles);
 }
 
-enum { MODE_SUITE, MODE_SLICE, MODE_ROW, MODE_MANIFEST };
+/* streamByKey returns the stream a digests key names, or -1. */
+static int streamByKey(const char *key) {
+    for (int i = 0; i < NUM_STREAMS; i++) {
+        if (!strcmp(key, STREAM_KEYS[i])) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+enum {
+    MODE_SUITE,
+    MODE_DIGEST_TEXT,
+    MODE_SAMPLE_TEXT,
+    MODE_PATTERN_TEXT,
+    MODE_MANIFEST
+};
 
 static void usage(const char *program) {
     fprintf(stderr,
-            "usage: %s -o <out-dir> -v <h3-version> [-s <seed>] [--manifest]\n"
-            "       %s --digests <res> <first-base-cell> <last-base-cell>\n"
-            "       %s --resolution-row <res> < base-cell-rows\n",
-            program, program, program);
+            "usage: %s -o <out-dir> [-s <seed>] [-g <group-or-file>]...\n"
+            "       %s -o <out-dir> [-s <seed>] --manifest < sha256sum-output\n"
+            "       %s --digest-text <stream> <res> "
+            "[<first-base-cell> <last-base-cell>]\n"
+            "       %s [-s <seed>] --sample-text <stream> <res> <count>\n"
+            "       %s [-s <seed>] --pattern-text <count>\n",
+            program, program, program, program, program);
     exit(1);
 }
 
 int main(int argc, char *argv[]) {
     const char *outDir = NULL;
-    const char *version = NULL;
+    char version[32];
     uint64_t seed = DEFAULT_SEED;
     int mode = MODE_SUITE;
-    int res = 0, first = 0, last = 0;
+    int stream = 0, res = 0, first = 0, last = NUM_BASE_CELLS - 1;
+    int64_t patterns = 0, samples = 0;
+
+    snprintf(version, sizeof version, "%d.%d.%d", H3_VERSION_MAJOR,
+             H3_VERSION_MINOR, H3_VERSION_PATCH);
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-o") && i + 1 < argc) {
             outDir = argv[++i];
-        } else if (!strcmp(argv[i], "-v") && i + 1 < argc) {
-            version = argv[++i];
         } else if (!strcmp(argv[i], "-s") && i + 1 < argc) {
             seed = strtoull(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "-g") && i + 1 < argc) {
+            selectGroup(argv[++i]);
         } else if (!strcmp(argv[i], "--manifest")) {
             mode = MODE_MANIFEST;
-        } else if (!strcmp(argv[i], "--digests") && i + 3 < argc) {
-            mode = MODE_SLICE;
+        } else if (!strcmp(argv[i], "--digest-text") && i + 2 < argc) {
+            mode = MODE_DIGEST_TEXT;
+            stream = streamByKey(argv[++i]);
             res = atoi(argv[++i]);
-            first = atoi(argv[++i]);
-            last = atoi(argv[++i]);
-        } else if (!strcmp(argv[i], "--resolution-row") && i + 1 < argc) {
-            mode = MODE_ROW;
+            if (i + 2 < argc && argv[i + 1][0] != '-') {
+                first = atoi(argv[++i]);
+                last = atoi(argv[++i]);
+            }
+        } else if (!strcmp(argv[i], "--sample-text") && i + 3 < argc) {
+            mode = MODE_SAMPLE_TEXT;
+            stream = streamByKey(argv[++i]);
             res = atoi(argv[++i]);
+            samples = strtoll(argv[++i], NULL, 10);
+        } else if (!strcmp(argv[i], "--pattern-text") && i + 1 < argc) {
+            mode = MODE_PATTERN_TEXT;
+            patterns = strtoll(argv[++i], NULL, 10);
         } else {
             usage(argv[0]);
         }
     }
-    if (res < 0 || res > DIGESTS_SLICE_MAX_RES || first < 0 || last < first || last >= NUM_BASE_CELLS) {
+    int minRes = mode == MODE_SAMPLE_TEXT ? SAMPLES_MIN_RES : 0;
+    int maxRes = mode == MODE_SAMPLE_TEXT ? MAX_RES : DIGESTS_MAX_RES;
+    if (stream < 0 || res < minRes || res > maxRes || first < 0 ||
+        last < first || last >= NUM_BASE_CELLS || patterns < 0 || samples < 0 ||
+        (stream == S_POLYGONS && !hasPolygons(res))) {
         usage(argv[0]);
     }
-    if (mode == MODE_SLICE) {
-        writeDigestSlice(res, first, last);
+    validateSelection();
+    if (mode == MODE_DIGEST_TEXT || mode == MODE_SAMPLE_TEXT ||
+        mode == MODE_PATTERN_TEXT) {
+#ifdef _WIN32
+        /* The text is hashed byte for byte; keep its line endings as \n. */
+        _setmode(_fileno(stdout), _O_BINARY);
+#endif
+        if (mode == MODE_DIGEST_TEXT) {
+            writeDigestText(stream, res, first, last);
+        } else if (mode == MODE_SAMPLE_TEXT) {
+            writeSampleText(seed, stream, res, samples);
+        } else {
+            writePatternText(seed, patterns);
+        }
+        if (fflush(stdout) || ferror(stdout)) {
+            fail("write");
+        }
         return 0;
     }
-    if (mode == MODE_ROW) {
-        writeResolutionRow(res);
-        return 0;
-    }
-    if (!outDir || !version) {
+    if (!outDir) {
         usage(argv[0]);
-    }
-    if (version[0] == 'v') {
-        version++;
     }
     if (mode == MODE_MANIFEST) {
-        writeManifestFromDisk(outDir, version, seed);
+        writeManifestFromHashes(outDir, version, seed);
         return 0;
+    }
+    for (int i = 0; i < numSelected; i++) {
+        if (!strncmp(selectedNames[i], "digests", 7)) {
+            fail("digests files are written by digests.sh");
+        }
     }
 
     IndexGroup groups[] = {
-        {{"inspection/cells.jsonl", 0, ""}, sampleInspection, writeInspectionRecord},
-        {{"hierarchy/cells.jsonl", 0, ""}, sampleHierarchy, writeHierarchyRecord},
-        {{"traversal/cells.jsonl", 0, ""}, sampleTraversal, writeTraversalRecord},
+        {{"inspection/cells.jsonl", 0, ""},
+         sampleInspection,
+         writeInspectionRecord},
+        {{"hierarchy/cells.jsonl", 0, ""},
+         sampleHierarchy,
+         writeHierarchyRecord},
+        {{"traversal/cells.jsonl", 0, ""},
+         sampleTraversal,
+         writeTraversalRecord},
         {{"unsafe/cells.jsonl", 0, ""}, sampleUnsafe, writeUnsafeRecord},
         {{"edges/cells.jsonl", 0, ""}, sampleTraversal, writeEdgesRecord},
         {{"vertexes/cells.jsonl", 0, ""}, sampleTraversal, writeVertexesRecord},
@@ -2650,26 +2812,29 @@ int main(int argc, char *argv[]) {
         {{"regions/polygons.jsonl", 0, ""}, sampleRegions, writeRegionsSubject},
         {{"floats/cells.jsonl", 0, ""}, sampleTraversal, writeFloatCellRecord},
         {{"floats/edges.jsonl", 0, ""}, sampleTraversal, writeFloatEdgeSubject},
-        {{"floats/vertexes.jsonl", 0, ""}, sampleTraversal, writeFloatVertexSubject},
-        {{"floats/distances.jsonl", 0, ""}, sampleTraversal, writeDistanceSubject},
+        {{"floats/vertexes.jsonl", 0, ""},
+         sampleTraversal,
+         writeFloatVertexSubject},
+        {{"floats/distances.jsonl", 0, ""},
+         sampleTraversal,
+         writeDistanceSubject},
     };
     size_t numGroups = sizeof groups / sizeof groups[0];
-    FileInfo files[sizeof groups / sizeof groups[0] + 4 + NUM_CURATED_FILES];
+    FileInfo files[sizeof groups / sizeof groups[0] + 1 + NUM_CURATED_FILES];
     for (size_t i = 0; i < numGroups; i++) {
-        writeIndexGroup(outDir, seed, &groups[i]);
+        if (selected(groups[i].info.name)) {
+            writeIndexGroup(outDir, seed, &groups[i]);
+        }
         files[i] = groups[i].info;
     }
     files[numGroups] = (FileInfo){"floats/resolutions.jsonl", 0, ""};
-    writeFloatResolutionsFile(outDir, &files[numGroups]);
-    files[numGroups + 1] = (FileInfo){"digests/resolutions.jsonl", 0, ""};
-    files[numGroups + 2] = (FileInfo){"digests/baseCells.jsonl", 0, ""};
-    writeDigestsFiles(outDir, &files[numGroups + 1], &files[numGroups + 2]);
-    files[numGroups + 3] = (FileInfo){"digests/patterns.jsonl", 0, ""};
-    writePatternsFile(outDir, seed, &files[numGroups + 3]);
-    writeCuratedFiles(outDir, seed, &files[numGroups + 4]);
-    if (numGroups + 4 + NUM_CURATED_FILES != COUNT(SUITE_FILES)) {
+    if (selected(files[numGroups].name)) {
+        writeFloatResolutionsFile(outDir, &files[numGroups]);
+    }
+    writeCuratedFiles(outDir, seed, &files[numGroups + 1]);
+    if (numGroups + 1 + NUM_CURATED_FILES + NUM_DIGESTS_FILES !=
+        COUNT(SUITE_FILES)) {
         fail("SUITE_FILES is out of step with the writers");
     }
-    writeManifestFromDisk(outDir, version, seed);
     return 0;
 }

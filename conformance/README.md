@@ -18,7 +18,7 @@ contract, including what it deliberately leaves out.
 
 **Discrete outputs are identical to the reference.** Indexes, counts,
 booleans, errors, sets and sequences of indexes are compared exactly,
-exhaustively over every cell at resolutions 0 through 7 through the digest
+exhaustively over every cell at resolutions 0 through 8 through the digest
 streams and by sample beyond. There is no tolerance on a cell index.
 
 **Coordinates are within 1e-12 degrees of arc of the reference**, measured
@@ -126,8 +126,8 @@ floats/distances.jsonl
 floats/resolutions.jsonl
 floats/curated.jsonl
 digests/resolutions.jsonl
-digests/baseCells.jsonl
 digests/patterns.jsonl
+digests/samples.jsonl
 ```
 
 `manifest.json` is the only file a consumer opens by name. Every record file
@@ -577,29 +577,24 @@ Examples:
 
 ### `digests`
 
-Digests over **every cell at resolutions 0 through 7**, 115,664,014 cells
+Digests over **every cell at resolutions 0 through 8**, 807,440,136 cells
 in all, so the group checks the whole grid at those resolutions without
-storing it, plus a digest over a stream of arbitrary 64-bit words for the
-validity functions. Two files hold the same thirteen per-cell streams at
-two levels:
+storing it, plus digests over a sample of up to a million cells at each
+resolution from 9 through 15, where the grid is too large to enumerate, and
+a digest over a stream of arbitrary 64-bit words for the validity functions.
 
-- `digests/baseCells.jsonl`: one line per resolution and base cell,
-  `{"res", "baseCell", "count", "digests"}`, each stream run over the cells
-  of that resolution descending from that base cell, in ascending order.
-  This is the primary digest: a mismatch localises to one subtree, which a
-  bisecting rerun of the generator resolves.
-- `digests/resolutions.jsonl`: one line per resolution, `{"res", "count",
-  "digests"}`, where `count` is the sum of the 122 base-cell counts and each
-  stream's digest is the SHA-256 of the 122 per-base-cell hex digests of that
-  stream, as 64-character lowercase ASCII strings concatenated in base-cell
-  order with nothing between them. Ascending order over all cells is
-  base-cell order then digit order, so this fixes every line of the
-  resolution in sequence while letting the 122 subtrees be computed in any
-  order or in parallel; resolution 7 is 98.8 million cells and takes about
-  an hour on one core. A consumer must also check that `getNumCells(res)`
-  equals `count`, and that `getPentagons(res)` returns twelve valid pentagons
-  at `res` in ascending order. Neither needs the grid enumerated, so both
-  apply to every line, however many resolutions a run digests.
+`digests/resolutions.jsonl` has one line per resolution, `{"res", "count",
+"digests"}`, where `count` is the number of cells at the resolution and
+each stream's digest is the SHA-256 of the whole stream: every cell of the
+resolution in ascending order, one line each, each line ended by `\n`.
+Resolution 8 is 691.8 million cells. A consumer must also check that
+`getNumCells(res)` equals `count`, and that `getPentagons(res)` returns
+twelve valid pentagons at `res` in ascending order. Neither needs the grid
+enumerated, so both apply to every line, however many resolutions a run
+digests. Ascending order over all cells is base-cell order then digit
+order, so to find where an implementation departs from a digest, compare
+the text of the stream for a range of base cells with the reference's (see
+Running and regenerating).
 
 `digests` is an object from stream name to hex SHA-256. Every stream has
 one line per cell, starting with the cell. The `polygons` stream exists
@@ -638,6 +633,12 @@ Line examples, for the resolution-1 pentagon `81083ffffffffff`, in the
 81083ffffffffff 81083ffffffffff
 ```
 
+A cell at resolution 15 has no children, and only `digests/samples.jsonl`
+reaches that resolution. There the first two fields of a `children` line are
+the error names `cellToCenterChild(cell, 16)` and `cellToChildrenSize(cell,
+16)` return, and a `compact` line is the cell followed by the error name
+`cellToChildrenSize(cell, 16)` returns.
+
 `roundTrip` lines repeat the cell whenever its center maps back to it, which
 is the property being checked. The `compact` stream exercises a set that
 must not merge; a full set of children compacting to the cell is covered by
@@ -649,11 +650,13 @@ Example record:
 {"res":0,"count":122,"digests":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
 ```
 
-Enumerating resolution 6 takes minutes in a port and resolution 7 half an
-hour on one core, so a runner may stop earlier by default and offer a way to
-go further; the Go runner stops at resolution 3 unless
-`H3_CONFORMANCE_DIGESTS_MAXRES` says otherwise, and computes the base cells
-of a resolution in parallel.
+Enumerating resolution 6 takes minutes in a port, resolution 7 half an hour
+and resolution 8 several hours on one core, so a runner may stop earlier by
+default and offer a way to go further; the Go runner stops at resolution 3
+unless `H3_CONFORMANCE_DIGESTS_MAXRES` says otherwise. A digest is over the
+text in order, but the text need not be produced in order: the Go runner
+computes it for many runs of consecutive cells at once and feeds the hashes
+in sequence.
 
 `digests/patterns.jsonl` covers the validity functions on inputs that are
 not cells: one line per tier, `{"count", "digests"}`, where `count` is
@@ -680,6 +683,31 @@ most patterns are a valid cell with one field disturbed, which is where
 validators that only check the mode and resolution are caught out. The Go
 runner stops at the one-million tier unless
 `H3_CONFORMANCE_PATTERNS_MAXCOUNT` says otherwise.
+
+`digests/samples.jsonl` carries the per-cell streams to the resolutions that
+are too fine to enumerate, 9 through 15: one line per resolution and tier,
+`{"res", "count", "digests"}`, where `count` is 10000, 100000 or 1000000 and
+`digests` has the twelve streams that exist above resolution 2, run over the
+first `count` subjects of that resolution's sample in the order the Sampling
+section produces them, repeats included. As with the patterns, the three
+digests of a resolution are over the first `count` lines of the **same**
+streams, so a runner computes all three in one pass.
+
+The sample is deliberately not uniform, because a uniform draw at these
+resolutions essentially never lands where the grid is irregular. It starts
+with every cell within three steps of a pentagon; after that an eighth of
+the subjects are cells that straddle an edge of the icosahedron, reached by
+walking down the hierarchy through cells that do, an eighth are descendants
+of a pentagon of a coarser resolution, and the rest are uniform.
+
+Example record:
+
+```json
+{"res":9,"count":10000,"digests":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
+```
+
+The Go runner stops at the ten-thousand tier unless
+`H3_CONFORMANCE_SAMPLES_MAXCOUNT` says otherwise.
 
 ## Curated files
 
@@ -835,7 +863,8 @@ a generator written against the C library directly reproduces this suite byte
 for byte, and so that a failing line can be traced to the step that produced
 it. The procedure for each file is given here in full. Every file starts
 from a fresh generator whose state is the seed, so files can be produced
-independently and in any order.
+independently and in any order; `digests/samples.jsonl` starts one per
+resolution, as its section states.
 
 ### Pseudo-random source
 
@@ -1015,14 +1044,12 @@ with the far target unless the two are the same cell.
 `resolutions.jsonl`: one line per resolution 0 through 16, in that order.
 No draws.
 
-### `digests/resolutions.jsonl` and `digests/baseCells.jsonl`
+### `digests/resolutions.jsonl`
 
-One line per resolution 0 through 7, in that order, and within
-`baseCells.jsonl` one line per base cell 0 through 121 for each resolution.
-No draws; the inputs are every cell at the resolution, enumerated as
+One line per resolution 0 through 8, in that order. No draws; the inputs
+are every cell at the resolution, enumerated as
 `cellToChildren(baseCell, res)` for each base cell in order, each sorted
-ascending. The resolution line is derived from the base-cell lines as the
-`digests` group states.
+ascending.
 
 ### `digests/patterns.jsonl`
 
@@ -1044,6 +1071,24 @@ until `isValidCell` accepts one), then:
 A digest is recorded after the 100,000th, the 1,000,000th and the
 10,000,000th pattern.
 
+### `digests/samples.jsonl`
+
+For each resolution `r` from 9 through 15, in that order, one million
+subjects from a fresh generator whose state is the seed plus `r`. The first
+372 subjects take no draws: for each pentagon of `getPentagons(r)` in
+ascending order, the cells of `gridDisk(pentagon, 3)` in ascending order.
+Every later subject is drawn as follows. Draw 8 for the kind:
+
+| Kind | Subject |
+|---|---|
+| 0 | an edge walk: draw 42 for a start among the 42 base cells for which `getIcosahedronFaces` returns more than one face, in ascending order; then, for each resolution `s` from 1 to `r`, take the children of the current cell at `s` in ascending order, keep those for which `getIcosahedronFaces` returns more than one face, or all of them if there is none, and draw their number for the next cell among them |
+| 1 | a pentagon descent: draw `r` for a resolution `z`, draw 12 for a start among `getPentagons(z)` in ascending order; then, for each resolution `s` from `z + 1` to `r`, draw the number of children of the current cell at `s` for the next cell among them in ascending order |
+| 2 to 7 | a valid cell at `r`: draw cells at `r` until `isValidCell` accepts one |
+
+Subjects are kept in the order produced and are not deduplicated. Digests
+are recorded after the 10,000th, the 100,000th and the 1,000,000th subject
+of each resolution, the 372 fixed ones included.
+
 ### Curated files
 
 No draws. The subjects are the tables under Curated files, written in the
@@ -1057,8 +1102,9 @@ pure Go.
 
 Every push runs the suite at its default depths. The `Nightly` workflow
 (`.github/workflows/nightly.yml`) runs the whole module once a day on
-linux-amd64, linux-arm64 and macOS with `H3_CONFORMANCE_DIGESTS_MAXRES=7`,
-`H3_CONFORMANCE_PATTERNS_MAXCOUNT=10000000`, `H3_INVARIANTS_MAXRES=3` and
+linux-amd64, linux-arm64 and macOS with `H3_CONFORMANCE_DIGESTS_MAXRES=8`,
+`H3_CONFORMANCE_PATTERNS_MAXCOUNT=10000000`,
+`H3_CONFORMANCE_SAMPLES_MAXCOUNT=1000000`, `H3_INVARIANTS_MAXRES=3` and
 `H3_EXACT_PROJECTION_MAXRES=4`, without the race detector, and opens or
 updates an issue labelled `nightly` when a scheduled run fails. It can be
 started by hand from the Actions tab.
@@ -1080,19 +1126,41 @@ through Go. Regenerate after moving the submodule to a new release, and
 expect a diff only when the reference's behaviour changed.
 
 ```
-gen -o <out-dir> -v <h3-version> [-s <seed>]
+gen -o <out-dir> [-s <seed>] [-g <group-or-file>]...
 ```
 
-`generate.sh` writes digests for resolutions 0 through 6 in one process,
-about ten minutes. Resolution 7 is produced separately by
-`internal/gen/digests.sh 7 testdata`, which runs one generator process per
-base cell (`gen --digests <res> <first> <last>` prints base-cell rows to
-standard output), concatenates the rows in base-cell order, derives the
-resolution row from them (`gen --resolution-row <res>` reads base-cell rows
-on standard input), replaces that resolution's rows in the two digest files
-and rewrites the manifest (`gen --manifest`). On twelve cores it takes a few
-minutes. Run it again after `generate.sh`, which does not keep the
-resolution 7 rows.
+The group directories must already exist. `-g` restricts the run to one
+group (`inspection`) or one file (`floats/cells.jsonl`) and may be repeated.
+The record files take seconds.
+
+The generator contains no hash function. For the digests it writes the text
+of one stream to standard output and the hash is taken from the pipe by the
+platform's tool, so the text is never stored:
+
+```
+gen --digest-text <stream> <res> [<first-base-cell> <last-base-cell>] | sha256sum
+gen [-s <seed>] --sample-text <stream> <res> <count> | sha256sum
+gen [-s <seed>] --pattern-text <count> | sha256sum
+```
+
+`internal/gen/digests.sh <path-to-gen> <suite-dir>` runs these for every
+stream, resolution and tier, several at a time, and writes the three
+`digests` files. One stream of resolution 8 takes about an hour, and so does
+the script on a dozen cores. The same commands without the hash dump a
+stream, optionally for a range of base cells, to `diff` against another
+implementation's.
+
+The manifest is written last, from the hashes of the record files it is to
+list in the format `sha256sum` prints, and takes `h3Version` from the
+library's version macros:
+
+```
+cd <out-dir>
+sha256sum */*.jsonl | gen -o . --manifest
+```
+
+`generate.sh` does all three. With `SKIP_DIGESTS=1` it leaves the digests
+files as they are, for a change that does not touch them.
 
 ## Where the files should live
 
