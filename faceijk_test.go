@@ -124,7 +124,7 @@ func toH3Stepwise(fijk faceIJK, res int) (Cell, error) {
 		}
 
 		for range rotation.ccwRot60 {
-			cell = cell.rotatePent60ccw()
+			cell = rotatePent60ccwByDigit(cell)
 		}
 	} else if rotation.ccwRot60 != 0 {
 		cell = rotate60ccwByDigit(cell, rotation.ccwRot60)
@@ -366,12 +366,163 @@ func TestToVec3SubstrateClassIII(t *testing.T) {
 // rotate60ccwBy.
 func rotate60ccwByDigit(cell Cell, rotations int) Cell {
 	for range rotations {
-		for res := 1; res <= MaxResolution; res++ {
-			cell = cell.setIndexDigit(res, rotate60ccw(indexDigit(cell, res)))
-		}
+		cell = rotate60ccwOnceByDigit(cell)
 	}
 
 	return cell
+}
+
+// rotate60ccwOnceByDigit is rotate60ccw one resolution digit at a time, its
+// reference.
+func rotate60ccwOnceByDigit(c Cell) Cell {
+	res := c.Resolution()
+	for r := 1; r <= res; r++ {
+		c = c.setIndexDigit(r, rotate60ccw(indexDigit(c, r)))
+	}
+
+	return c
+}
+
+// rotate60cwOnceByDigit is rotate60cw one resolution digit at a time, its
+// reference.
+func rotate60cwOnceByDigit(c Cell) Cell {
+	res := c.Resolution()
+	for r := 1; r <= res; r++ {
+		c = c.setIndexDigit(r, rotate60cw(indexDigit(c, r)))
+	}
+
+	return c
+}
+
+// leadingNonZeroDigitByDigit is leadingNonZeroDigit one resolution digit at a
+// time, its reference.
+func leadingNonZeroDigitByDigit(c Cell) int {
+	for r := 1; r <= c.Resolution(); r++ {
+		d := indexDigit(c, r)
+		if d != centerDigit {
+			return d
+		}
+	}
+
+	return centerDigit
+}
+
+// rotatePent60ccwByDigit is rotatePent60ccw one resolution digit at a time,
+// its reference.
+func rotatePent60ccwByDigit(c Cell) Cell {
+	foundFirstNonZero := false
+
+	for r := 1; r <= c.Resolution(); r++ {
+		c = c.setIndexDigit(r, rotate60ccw(indexDigit(c, r)))
+
+		if !foundFirstNonZero && indexDigit(c, r) != centerDigit {
+			foundFirstNonZero = true
+
+			if leadingNonZeroDigitByDigit(c) == kAxesDigit {
+				c = rotate60ccwOnceByDigit(c)
+			}
+		}
+	}
+
+	return c
+}
+
+// rotatePent60cwByDigit is rotatePent60cw one resolution digit at a time, its
+// reference.
+func rotatePent60cwByDigit(c Cell) Cell {
+	foundFirstNonZero := false
+
+	for r := 1; r <= c.Resolution(); r++ {
+		c = c.setIndexDigit(r, rotate60cw(indexDigit(c, r)))
+
+		if !foundFirstNonZero && indexDigit(c, r) != centerDigit {
+			foundFirstNonZero = true
+
+			if leadingNonZeroDigitByDigit(c) == kAxesDigit {
+				c = rotate60cwOnceByDigit(c)
+			}
+		}
+	}
+
+	return c
+}
+
+// cellsForRotation returns cells to rotate: every digit value in every place at
+// every resolution, with centers above it and a spread of digits below, and
+// random bit patterns, which also put values other than 7 in the digits a cell
+// does not use.
+func cellsForRotation() []Cell {
+	random := rand.New(rand.NewSource(1))
+
+	var cells []Cell
+
+	for res := 0; res <= MaxResolution; res++ {
+		base := Cell(h3Init) | Cell(res)<<resolutionOffset
+
+		for place := 1; place <= res; place++ {
+			for digit := range numDigits + 1 {
+				cell := base
+
+				for above := 1; above < place; above++ {
+					cell = cell.setIndexDigit(above, centerDigit)
+				}
+
+				cell = cell.setIndexDigit(place, digit)
+
+				for below := place + 1; below <= res; below++ {
+					cell = cell.setIndexDigit(below, random.Intn(numDigits+1))
+				}
+
+				cells = append(cells, cell)
+			}
+		}
+
+		// Every digit the center.
+		cell := base
+		for place := 1; place <= res; place++ {
+			cell = cell.setIndexDigit(place, centerDigit)
+		}
+
+		cells = append(cells, cell)
+	}
+
+	for range 20_000 {
+		cells = append(cells, Cell(random.Uint64()))
+	}
+
+	return cells
+}
+
+func TestCellRotationsMatchByDigit(t *testing.T) {
+	t.Parallel()
+
+	cells := cellsForRotation()
+
+	tests := map[string]struct {
+		got  func(Cell) Cell
+		want func(Cell) Cell
+	}{
+		"rotate60ccw":     {got: Cell.rotate60ccw, want: rotate60ccwOnceByDigit},
+		"rotate60cw":      {got: Cell.rotate60cw, want: rotate60cwOnceByDigit},
+		"rotatePent60ccw": {got: func(cell Cell) Cell { return cell.rotatePent60ccwBy(1) }, want: rotatePent60ccwByDigit},
+		"rotatePent60cw":  {got: Cell.rotatePent60cw, want: rotatePent60cwByDigit},
+		"leadingNonZeroDigit": {
+			got:  func(cell Cell) Cell { return Cell(cell.leadingNonZeroDigit()) },
+			want: func(cell Cell) Cell { return Cell(leadingNonZeroDigitByDigit(cell)) },
+		},
+	}
+
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			for _, give := range cells {
+				if got, want := tt.got(give), tt.want(give); got != want {
+					t.Fatalf("%s(%#x) = %#x, want %#x", name, uint64(give), uint64(got), uint64(want))
+				}
+			}
+		})
+	}
 }
 
 func TestRotate60ccwBy(t *testing.T) {
@@ -689,4 +840,21 @@ func TestClosestFaceMatchesEveryFace(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRotatePent60ccwByMatchesRepeated(t *testing.T) {
+	t.Parallel()
+
+	for _, give := range cellsForRotation() {
+		want := give
+
+		for rotations := range 6 {
+			if got := give.rotatePent60ccwBy(rotations); got != want {
+				t.Fatalf("rotatePent60ccwBy(%#x, %d) = %#x, want %#x",
+					uint64(give), rotations, uint64(got), uint64(want))
+			}
+
+			want = rotatePent60ccwByDigit(want)
+		}
+	}
 }

@@ -624,19 +624,28 @@ func rotate60cw(digit int) int {
 
 // --- H3 index rotation ---
 
+// digitLowBits has the lowest bit of each of the fifteen resolution digits set.
+const digitLowBits = h3Init / digitMask
+
+// usedDigits returns a mask of the digits of c at its resolution and coarser,
+// leaving out those of the finer resolutions it does not use.
+func (c Cell) usedDigits() Cell {
+	return h3Init &^ (1<<((MaxResolution-c.Resolution())*perDigitOffset) - 1)
+}
+
 // rotate60ccw returns c with every resolution digit rotated 60°
 // counterclockwise, rotating the whole index about its base cell center.
 func (c Cell) rotate60ccw() Cell {
-	res := c.Resolution()
-	for r := 1; r <= res; r++ {
-		c = c.setIndexDigit(r, rotate60ccw(indexDigit(c, r)))
-	}
-
-	return c
+	return c.rotate60ccwBy(1)
 }
 
-// digitLowBits has the lowest bit of each of the fifteen resolution digits set.
-const digitLowBits = h3Init / digitMask
+// rotate60cw returns c with every resolution digit rotated 60° clockwise,
+// rotating the whole index about its base cell center.
+func (c Cell) rotate60cw() Cell {
+	const clockwise = 5
+
+	return c.rotate60ccwBy(clockwise)
+}
 
 // rotate60ccwBy returns c rotated 60° counterclockwise rotations times about its
 // base cell center, rotating every digit at once. rotations must be in [0, 6).
@@ -647,12 +656,21 @@ const digitLowBits = h3Init / digitMask
 // turn cycles its three bits. Any number of sixths of a turn is a half turn or
 // not, by its parity, and zero, one or two cycles, by its remainder modulo 3.
 //
-// The center digit and the 7 that fills the unused resolutions are unchanged
-// by a cycle, and are left out of the complement.
+// The center digit and a digit of 7 are unchanged by a cycle, and are left out
+// of the complement. The digits of resolutions finer than c's are not part of
+// the cell and are put back as they were, whatever they hold.
 func (c Cell) rotate60ccwBy(rotations int) Cell {
+	return c.rotateDigits60ccwBy(rotations, c.usedDigits())
+}
+
+// rotateDigits60ccwBy is rotate60ccwBy for the digits in used, a mask of whole
+// digits, leaving the rest of c as it is. A caller that knows every digit
+// outside c's resolution is 7, which no rotation changes, can pass h3Init and
+// not wait for the resolution to be read back out of c.
+func (c Cell) rotateDigits60ccwBy(rotations int, used Cell) Cell {
 	const cycles = 3
 
-	digits := c & h3Init
+	digits := c & used
 
 	if rotations%2 == 1 {
 		anyBit := digits | digits>>1 | digits>>2
@@ -669,74 +687,73 @@ func (c Cell) rotate60ccwBy(rotations int) Cell {
 		digits = digits<<2&(digitLowBits<<2) | digits>>1&(digitLowBits|digitLowBits<<1)
 	}
 
-	return c&^h3Init | digits
-}
-
-// rotate60cw returns c with every resolution digit rotated 60° clockwise,
-// rotating the whole index about its base cell center.
-func (c Cell) rotate60cw() Cell {
-	res := c.Resolution()
-	for r := 1; r <= res; r++ {
-		c = c.setIndexDigit(r, rotate60cw(indexDigit(c, r)))
-	}
-
-	return c
+	return c&^used | digits&used
 }
 
 // leadingNonZeroDigit returns the first (coarsest) non-center resolution digit
 // of c, or the center digit if every digit is the center.
 func (c Cell) leadingNonZeroDigit() int {
-	for r := 1; r <= c.Resolution(); r++ {
-		d := indexDigit(c, r)
-		if d != centerDigit {
-			return d
-		}
+	digits := uint64(c & c.usedDigits()) //nolint:gosec // 45 bits
+	if digits == 0 {
+		return centerDigit
 	}
 
-	return centerDigit
+	// The highest bit set is in the first digit that is not the center.
+	place := (bits.Len64(digits) - 1) / perDigitOffset
+
+	return int(digits >> (place * perDigitOffset) & digitMask)
 }
 
-// rotatePent60ccw rotates c 60° counterclockwise about a pentagon base cell
-// center. Pentagons have a deleted k-axis subsequence, so as the leading digit
-// is first encountered the index is rotated an extra step when needed to skip
-// over the missing direction and keep the index canonical.
-func (c Cell) rotatePent60ccw() Cell {
-	foundFirstNonZero := false
+// pentagonRotations60ccw[lead][rotations] is the number of 60° counterclockwise
+// turns of the whole index that rotations pentagon rotations come to, for an
+// index whose leading non-center digit is lead. Pentagons have a deleted k-axis
+// subsequence, so a pentagon rotation is one turn, or two when one would leave
+// the leading digit on the k axis, which keeps the index canonical.
+var pentagonRotations60ccw = buildPentagonRotations()
 
-	for r := 1; r <= c.Resolution(); r++ {
-		c = c.setIndexDigit(r, rotate60ccw(indexDigit(c, r)))
+// buildPentagonRotations computes pentagonRotations60ccw by following the
+// leading digit through one pentagon rotation after another.
+func buildPentagonRotations() (turns [numDigits + 1][6]int8) {
+	for lead := range turns {
+		digit := lead
 
-		if !foundFirstNonZero && indexDigit(c, r) != centerDigit {
-			foundFirstNonZero = true
+		for rotations := 1; rotations < len(turns[lead]); rotations++ {
+			digit = rotate60ccw(digit)
+			turns[lead][rotations] = turns[lead][rotations-1] + 1
 
-			if c.leadingNonZeroDigit() == kAxesDigit {
-				c = c.rotate60ccw()
+			if digit == kAxesDigit {
+				digit = rotate60ccw(digit)
+				turns[lead][rotations]++
 			}
 		}
 	}
 
-	return c
+	return turns
+}
+
+// rotatePent60ccwBy returns c rotated 60° counterclockwise about a pentagon
+// base cell center rotations times, as one turn of the whole index. rotations
+// must be in [0, 6).
+func (c Cell) rotatePent60ccwBy(rotations int) Cell {
+	turns := int(pentagonRotations60ccw[c.leadingNonZeroDigit()][rotations])
+
+	return c.rotate60ccwBy(turns % len(pentagonRotations60ccw[0]))
 }
 
 // rotatePent60cw rotates c 60° clockwise about a pentagon base cell center,
-// skipping the deleted k-axis subsequence as the leading digit is first
-// encountered so the index stays canonical.
+// going one step further when the leading digit would be left on the deleted k
+// axis so the index stays canonical. Clockwise the direction before K is IK.
 func (c Cell) rotatePent60cw() Cell {
-	foundFirstNonZero := false
+	const (
+		clockwise = 5
+		skipping  = 4
+	)
 
-	for r := 1; r <= c.Resolution(); r++ {
-		c = c.setIndexDigit(r, rotate60cw(indexDigit(c, r)))
-
-		if !foundFirstNonZero && indexDigit(c, r) != centerDigit {
-			foundFirstNonZero = true
-
-			if c.leadingNonZeroDigit() == kAxesDigit {
-				c = c.rotate60cw()
-			}
-		}
+	if c.leadingNonZeroDigit() == ikAxesDigit {
+		return c.rotate60ccwBy(skipping)
 	}
 
-	return c
+	return c.rotate60ccwBy(clockwise)
 }
 
 // --- FaceIJK to H3 index ---
@@ -884,6 +901,54 @@ func (c coordAxial) centerDescendant(res int) coordAxial {
 	return c
 }
 
+// faceAxialSide is the number of values an axial coordinate of a base cell
+// takes on each axis: -maxFaceCoord to maxFaceCoord.
+const faceAxialSide = 2*maxFaceCoord + 1
+
+// axialBaseCell is one entry of faceAxialBaseCells.
+type axialBaseCell struct {
+	// baseCell is the base cell, or -1 where the face has none.
+	baseCell int8
+	// ccwRot60 is the number of 60° counterclockwise rotations into the base
+	// cell's own orientation.
+	ccwRot60 int8
+	// pentagon is whether the base cell is a pentagon.
+	pentagon bool
+}
+
+// faceAxialBaseCells is faceIjkBaseCells indexed by face and then by axial
+// coordinate: (i+maxFaceCoord)*faceAxialSide + j+maxFaceCoord. Which of i, j
+// and k is the smallest differs from one point to the next, so going by way of
+// the normalized coordinate costs a mispredicted branch that this does not.
+var faceAxialBaseCells = buildFaceAxialBaseCells()
+
+// buildFaceAxialBaseCells computes faceAxialBaseCells.
+func buildFaceAxialBaseCells() (cells [NumIcosaFaces][faceAxialSide * faceAxialSide]axialBaseCell) {
+	for face := range cells {
+		for index := range cells[face] {
+			coord := coordIJK{
+				i: index/faceAxialSide - maxFaceCoord,
+				j: index%faceAxialSide - maxFaceCoord,
+			}.normalize()
+
+			if coord.i > maxFaceCoord || coord.j > maxFaceCoord || coord.k > maxFaceCoord {
+				cells[face][index].baseCell = -1
+
+				continue
+			}
+
+			rotation := faceIjkBaseCells[face][coord.i][coord.j][coord.k]
+			cells[face][index] = axialBaseCell{
+				baseCell: int8(rotation.baseCell), //nolint:gosec // below 122
+				ccwRot60: int8(rotation.ccwRot60), //nolint:gosec // below 6
+				pentagon: isBaseCellPentagon[rotation.baseCell],
+			}
+		}
+	}
+
+	return cells
+}
+
 // toH3 encodes a face-centered IJK coordinate at the given resolution into an H3
 // cell index. It sets the mode and resolution, walks from the finest resolution
 // up to the base cell digitStepResolutions digits at a time, then applies the
@@ -928,32 +993,46 @@ func (fijk faceIJK) toH3(res int) (Cell, error) {
 		cell = cell&^(Cell(1<<(digitRes*perDigitOffset)-1)<<shift) | digits<<shift
 	}
 
-	baseCoord := coordIJK{i: axial.i, j: axial.j}.normalize()
-	if baseCoord.i > maxFaceCoord || baseCoord.j > maxFaceCoord || baseCoord.k > maxFaceCoord {
+	if axial.i < -maxFaceCoord || axial.i > maxFaceCoord || axial.j < -maxFaceCoord || axial.j > maxFaceCoord {
 		return 0, ErrFailed
 	}
 
-	rotation := faceIjkBaseCells[fijk.face][baseCoord.i][baseCoord.j][baseCoord.k]
-	baseCell := rotation.baseCell
-	numRots := rotation.ccwRot60
+	base := faceAxialBaseCells[fijk.face][(axial.i+maxFaceCoord)*faceAxialSide+axial.j+maxFaceCoord]
+	if base.baseCell < 0 {
+		return 0, ErrFailed
+	}
+
+	baseCell := int(base.baseCell)
+	numRots := int(base.ccwRot60)
 
 	cell |= Cell(baseCell) << baseCellOffset
 
-	if isBaseCellPentagon[baseCell] {
-		if cell.leadingNonZeroDigit() == kAxesDigit {
+	if base.pentagon {
+		const clockwise = 5
+
+		// Every rotation here turns the whole index, so they add up to one,
+		// and how far each goes depends on the leading digit alone.
+		lead := cell.leadingNonZeroDigit()
+		rotations := 0
+
+		if lead == kAxesDigit {
+			// The k axis is the deleted one: turn off it, toward the face
+			// the coordinate came from.
 			offsets := baseCellCWOffsetPent[baseCell]
 			if offsets[0] == fijk.face || offsets[1] == fijk.face {
-				cell = cell.rotate60cw()
+				rotations = clockwise
+				lead = rotate60cw(lead)
 			} else {
-				cell = cell.rotate60ccw()
+				rotations = 1
+				lead = rotate60ccw(lead)
 			}
 		}
 
-		for range numRots {
-			cell = cell.rotatePent60ccw()
-		}
+		rotations += int(pentagonRotations60ccw[lead][numRots])
+		cell = cell.rotateDigits60ccwBy(rotations%len(pentagonRotations60ccw[lead]), h3Init)
 	} else if numRots != 0 {
-		cell = cell.rotate60ccwBy(numRots)
+		// The digits below res are still the 7s they were set to.
+		cell = cell.rotateDigits60ccwBy(numRots, h3Init)
 	}
 
 	return cell, nil

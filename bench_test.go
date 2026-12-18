@@ -26,6 +26,14 @@ var (
 		Lat: 25,
 		Lng: -5,
 	}
+	// benchGeosPentagon lie in base cell 4, a pentagon, where the digits go
+	// through the pentagon rotations.
+	benchGeosPentagon = [4]LatLng{
+		{Lat: 64, Lng: 12},
+		{Lat: 66, Lng: 8},
+		{Lat: 63, Lng: 9},
+		{Lat: 65.5, Lng: 13},
+	}
 	benchCell, _ = LatLngToCell(benchGeo, 15)
 
 	// benchPolygon is the boundary of a resolution 5 cell with two holes.
@@ -135,6 +143,19 @@ func BenchmarkLatLngToCellRotatedByRes(b *testing.B) {
 		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
 			for b.Loop() {
 				_, _ = LatLngToCell(benchGeoRotated, res)
+			}
+		})
+	}
+}
+
+func BenchmarkLatLngToCellPentagonByRes(b *testing.B) {
+	for res := range MaxResolution + 1 {
+		b.Run("res="+strconv.Itoa(res), func(b *testing.B) {
+			i := 0
+
+			for b.Loop() {
+				_, _ = LatLngToCell(benchGeosPentagon[i%len(benchGeosPentagon)], res)
+				i++
 			}
 		})
 	}
