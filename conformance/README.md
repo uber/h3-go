@@ -12,9 +12,7 @@ by any language without a schema and a failing line can be quoted as it is.
 
 ## What conformance means
 
-An implementation that passes the suite makes these promises, and only
-these. The rest of this file is the mechanism; this section is the
-contract, including what it deliberately leaves out.
+An implementation that passes the suite can be assured of the following:
 
 **Discrete outputs are identical to the reference.** Indexes, counts,
 booleans, errors, sets and sequences of indexes are compared exactly,
@@ -28,32 +26,8 @@ quantity is too small for a relative bound to be meaningful. The bound is
 what the reference meets against itself: the same C source built for
 x86-64 and arm64 differs in the last bits of most coordinate outputs, from
 fused multiply-add and libm differences, so bit identity is not something
-any implementation can promise, the reference included.
-
-**Why the bound is an angle and not a latitude and a longitude.** The
-projection produces a unit vector, and longitude is a chart on it that is
-singular at the poles: a point a given angular distance from the pole has
-a longitude defined only to that distance divided by `cos(lat)`. Two
-implementations that agree to a few ulps of arc, about 5e-14 degrees, can
-therefore differ in longitude by that times `1/cos(lat)`, which is 1,384 at
-the highest-latitude resolution 4 cell, latitude 89.96 degrees, and grows
-by about `sqrt(7)` per resolution as cells crowd toward the poles. A
-per-coordinate bound met at the equator is breached at the poles from
-about resolution 10 on, by the reference built for two architectures as
-much as by any port, while the angular distance between the same two
-points stays at a few ulps. Angular distance is the quantity the library
-actually computes and is well conditioned everywhere; see Tolerances.
-
-**The bound is a floor on agreement, not a ceiling on accuracy.** Checked
-against a 256-bit evaluation of the same formula, the pure-Go port places
-every cell center and boundary vertex within 1e-13 degrees of arc of the
-exact value, worst case 5.0e-14 for the latitude and longitude it returns
-(`exact_projection_test.go` at the repository root), and the reference evaluates the
-projection to the same few ulps. Two
-implementations that each sit that close to the truth differ by at most
-the sum of their errors, far inside the bound; the bound is set by what
-the reference meets against itself across platforms, not by how far
-either side is from the exact value.
+any implementation can promise, the reference included. Tolerances explains
+why the bound is an angle.
 
 **Knife-edge inputs are outside the contract**, and the suite avoids them
 by construction rather than by filtering. Where an output is a discrete
@@ -84,15 +58,15 @@ one implementation on two platforms:
   subtracting them so that a point is at distance exactly zero from
   itself; the reference takes radians and has nothing to fuse there.
 
-**Where the reference fails from its own limits, the better answer is
-allowed.** The classic `polygonToCells` returns `E_FAILED` when its output
-size estimate underestimates the fill, which happens for a band from 85 to
-89.9 degrees north spanning 179 degrees of longitude; an implementation
-without a fixed output buffer returns the cells. No such input is in the
-suite, so both behaviours pass. By contrast, `gridDistance` and
-`gridPathCells` returning `E_FAILED` for pairs that cross a pentagon or
-span too many faces is part of the contract: the reference's refusal is
-recorded and an implementation must refuse the same pairs.
+**`polygonToCells` limitations are not enforced in the conformance suite.**
+The classic `polygonToCells` returns `E_FAILED` when its output size
+estimate underestimates the fill, for example for a band from 85 to 89.9
+degrees north spanning 179 degrees of longitude. Inputs like this are not
+present in the conformance suite, so an implementation that returns the
+cells instead passes as well. This does not extend to `gridDistance` and
+`gridPathCells`: their returning `E_FAILED` for pairs that cross a pentagon
+or span too many faces is part of the contract, and an implementation must
+refuse the same pairs.
 
 **Not specified** because the reference does not specify it: the output of
 `compactCells` on an input of mixed resolutions, which is order dependent
@@ -130,12 +104,11 @@ digests/patterns.jsonl
 digests/samples.jsonl
 ```
 
-`manifest.json` is the only file a consumer opens by name. Every record file
-is listed in it with its line count and SHA-256, and a consumer must refuse a
-file whose hash does not match. Record files are grouped in one directory per
-function family; a group directory may hold several files. A `curated.jsonl`
-holds hand-chosen subjects in its group's record type (see Curated files);
-a consumer runs every file of a group the same way.
+`manifest.json` lists the record files with associated line count and SHA-256.
+Record files are grouped in one directory per function family; a group directory
+may hold several files. A `curated.jsonl` holds hand-chosen subjects in its
+group's record type (see Curated files). Every file in a group uses the same
+test harness.
 
 ### Manifest
 
@@ -240,6 +213,20 @@ Discrete outputs, which is everything else, are compared exactly.
   sets in ascending order, and `|` between consecutive sets. Text rather
   than binary so that a failing implementation can dump its stream and
   `diff` it against the reference's.
+
+**Why coordinates are bounded by an angle and not by a latitude and a
+longitude.** The projection produces a unit vector, and longitude is a chart on it that is
+singular at the poles: a point a given angular distance from the pole has
+a longitude defined only to that distance divided by `cos(lat)`. Two
+implementations that agree to a few ulps of arc, about 5e-14 degrees, can
+therefore differ in longitude by that times `1/cos(lat)`, which is 1,384 at
+the highest-latitude resolution 4 cell, latitude 89.96 degrees, and grows
+by about `sqrt(7)` per resolution as cells crowd toward the poles. A
+per-coordinate bound met at the equator is breached at the poles from
+about resolution 10 on, by the reference built for two architectures as
+much as by any port, while the angular distance between the same two
+points stays at a few ulps. Angular distance is the quantity the library
+actually computes and is well conditioned everywhere.
 
 ## Groups
 
@@ -584,8 +571,8 @@ resolution from 9 through 15, where the grid is too large to enumerate, and
 a digest over a stream of arbitrary 64-bit words for the validity functions.
 
 `digests/resolutions.jsonl` has one line per resolution, `{"res", "count",
-"digests"}`, where `count` is the number of cells at the resolution and
-each stream's digest is the SHA-256 of the whole stream: every cell of the
+"sha256"}`, where `count` is the number of cells at the resolution and
+`sha256` holds, for each stream, the SHA-256 of the whole stream: every cell of the
 resolution in ascending order, one line each, each line ended by `\n`.
 Resolution 8 is 691.8 million cells. A consumer must also check that
 `getNumCells(res)` equals `count`, and that `getPentagons(res)` returns
@@ -596,7 +583,7 @@ order, so to find where an implementation departs from a digest, compare
 the text of the stream for a range of base cells with the reference's (see
 Running and regenerating).
 
-`digests` is an object from stream name to hex SHA-256. Every stream has
+`sha256` is an object from stream name to hex SHA-256. Every stream has
 one line per cell, starting with the cell. The `polygons` stream exists
 only for resolutions 0 through 2, so those rows have thirteen keys and
 finer rows twelve. The streams are:
@@ -647,7 +634,7 @@ must not merge; a full set of children compacting to the cell is covered by
 Example record:
 
 ```json
-{"res":0,"count":122,"digests":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
+{"res":0,"count":122,"sha256":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
 ```
 
 Enumerating resolution 6 takes minutes in a port, resolution 7 half an hour
@@ -659,9 +646,9 @@ computes it for many runs of consecutive cells at once and feeds the hashes
 in sequence.
 
 `digests/patterns.jsonl` covers the validity functions on inputs that are
-not cells: one line per tier, `{"count", "digests"}`, where `count` is
-100000, 1000000 or 10000000 and `digests` has the single stream
-`validity`. The stream is one line per 64-bit pattern, drawn as the
+not cells: one line per tier, `{"count", "sha256"}`, where `count` is
+100000, 1000000 or 10000000 and `sha256` has the SHA-256 of the single
+stream `validity`. The stream is one line per 64-bit pattern, drawn as the
 Sampling section describes, and the three digests are over the first
 `count` lines of the **same** stream, so a runner computes all three in one
 pass. Each line is the pattern in lowercase hex without leading zeros, then
@@ -686,12 +673,14 @@ runner stops at the one-million tier unless
 
 `digests/samples.jsonl` carries the per-cell streams to the resolutions that
 are too fine to enumerate, 9 through 15: one line per resolution and tier,
-`{"res", "count", "digests"}`, where `count` is 10000, 100000 or 1000000 and
-`digests` has the twelve streams that exist above resolution 2, run over the
-first `count` subjects of that resolution's sample in the order the Sampling
+`{"res", "count", "sha256"}`, where `count` is 10000, 100000 or 1000000 and
+`sha256` is an object from stream name to hex SHA-256, as in
+`digests/resolutions.jsonl`. It has the twelve streams that exist above
+resolution 2, and each value is the SHA-256 of that stream's text for the
+first `count` subjects of the resolution's sample, in the order the Sampling
 section produces them, repeats included. As with the patterns, the three
-digests of a resolution are over the first `count` lines of the **same**
-streams, so a runner computes all three in one pass.
+rows of a resolution hash the first `count` lines of the **same** streams,
+so a runner computes all three in one pass.
 
 The sample is deliberately not uniform, because a uniform draw at these
 resolutions essentially never lands where the grid is irregular. It starts
@@ -703,7 +692,7 @@ of a pentagon of a coarser resolution, and the rest are uniform.
 Example record:
 
 ```json
-{"res":9,"count":10000,"digests":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
+{"res":9,"count":10000,"sha256":{"cells":"...","children":"...","compact":"...","disks":"...","distances":"...","edges":"...","inspection":"...","localIj":"...","parents":"...","rings":"...","roundTrip":"...","vertexes":"..."}}
 ```
 
 The Go runner stops at the ten-thousand tier unless

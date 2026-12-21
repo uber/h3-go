@@ -362,7 +362,7 @@ type ResolutionDigestsRecord struct {
 	// Count is the number of cells at Res.
 	Count int64 `json:"count"`
 	// Digests maps each stream to its lowercase hex SHA-256.
-	Digests map[string]string `json:"digests"`
+	Digests map[string]string `json:"sha256"`
 }
 
 // SampleDigestsRecord holds the per-cell stream digests over the first Count
@@ -375,7 +375,7 @@ type SampleDigestsRecord struct {
 	// Count is how many subjects the digests cover.
 	Count int64 `json:"count"`
 	// Digests maps each stream to its lowercase hex SHA-256.
-	Digests map[string]string `json:"digests"`
+	Digests map[string]string `json:"sha256"`
 }
 
 // subject names the record by its resolution and subject count.
@@ -391,7 +391,7 @@ type PatternsDigestsRecord struct {
 	// Count is how many patterns the digest covers.
 	Count int64 `json:"count"`
 	// Digests maps the single stream, "validity", to its lowercase hex SHA-256.
-	Digests map[string]string `json:"digests"`
+	Digests map[string]string `json:"sha256"`
 }
 
 // subject names the record by its pattern count.

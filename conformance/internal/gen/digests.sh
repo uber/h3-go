@@ -91,10 +91,10 @@ RUN
 # shellcheck disable=SC2016
 xargs -P "$jobs" -I'{}' sh -c 'sh "$1" "$2" "$3" $4' sh "$work/run" "$generator" "$work" '{}' < "$work/jobs"
 
-# digests prints the "digests" object of the row whose results are named
+# digests prints the "sha256" object of the row whose results are named
 # <prefix>-<stream>, and closes the row.
 digests() {
-    printf '"digests":{'
+    printf '"sha256":{'
     sep=
     for stream in $streams; do
         if hasStream "$stream" "$2"; then
@@ -120,5 +120,5 @@ for res in $sampleResolutions; do
 done > "$out/samples.jsonl"
 
 for count in $patternCounts; do
-    printf '{"count":%d,"digests":{"validity":"%s"}}\n' "$count" "$(cat "$work/patterns-$count")"
+    printf '{"count":%d,"sha256":{"validity":"%s"}}\n' "$count" "$(cat "$work/patterns-$count")"
 done > "$out/patterns.jsonl"
